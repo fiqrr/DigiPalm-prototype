@@ -1532,6 +1532,66 @@
       }
     };
 
+    const DEFAULT_CASHFLOW = Object.freeze({
+      simArea: 10,
+      tbsPrice: 2850,
+      yieldHa: 1.6,
+      totalTon: 16,
+      costFert: 550000,
+      costWeed: 220000,
+      costHarvest: 250,
+      costTransport: 180,
+      costOverhead: 2500000
+    });
+
+    function registerIndonesiaProj4() {
+      if (typeof proj4 === "undefined") return;
+      for (let zone = 46; zone <= 54; zone++) {
+        proj4.defs(`EPSG:326${zone}`, `+proj=utm +zone=${zone} +datum=WGS84 +units=m +no_defs +type=crs`);
+        proj4.defs(`EPSG:327${zone}`, `+proj=utm +zone=${zone} +south +datum=WGS84 +units=m +no_defs +type=crs`);
+      }
+    }
+
+    function haversineMeters(lat1, lng1, lat2, lng2) {
+      const toRad = Math.PI / 180;
+      const dLat = (lat2 - lat1) * toRad;
+      const dLng = (lng2 - lng1) * toRad;
+      const a =
+        Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+        Math.cos(lat1 * toRad) * Math.cos(lat2 * toRad) *
+        Math.sin(dLng / 2) * Math.sin(dLng / 2);
+      return 2 * 6371008.8 * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)));
+    }
+
+    function getNextTreeNumber() {
+      let maxNum = 0;
+      for (let i = 0; i < state.trees.length; i++) {
+        const m = String(state.trees[i].id || "").match(/(\d+)$/);
+        if (m) maxNum = Math.max(maxNum, parseInt(m[1], 10));
+      }
+      return maxNum + 1;
+    }
+
+    function getNextBlockNumber() {
+      let maxNum = 0;
+      for (let i = 0; i < state.blocks.length; i++) {
+        const m = String(state.blocks[i].name || "").match(/(\d+)$/);
+        if (m) maxNum = Math.max(maxNum, parseInt(m[1], 10));
+      }
+      return maxNum + 1;
+    }
+
+    function pixelToLngLatFromCorners(px, py, width, height, corners) {
+      const u = px / Math.max(1, width);
+      const v = py / Math.max(1, height);
+      const [tl, tr, br, bl] = corners;
+      const topLng = tl[0] + (tr[0] - tl[0]) * u;
+      const topLat = tl[1] + (tr[1] - tl[1]) * u;
+      const botLng = bl[0] + (br[0] - bl[0]) * u;
+      const botLat = bl[1] + (br[1] - bl[1]) * u;
+      return [topLng + (botLng - topLng) * v, topLat + (botLat - topLat) * v];
+    }
+
     /* =========================================================
        2. APPLICATION STATE (100% CLEAN BY DEFAULT, NO DEMO)
     ========================================================= */
@@ -1547,55 +1607,57 @@
       inspectIndex: -1,
       drawingCoords: [],
       rulerCoords: [],
-      orthoOverlay: null,  // { canvas, bounds: [west, south, east, north], gsd, name }
+      orthoOverlay: null,  // { canvas, bounds: [west, south, east, north], corners: [tl,tr,br,bl], gsd, name, objectUrl }
       onnxSession: null,
       seasonMode: "stable",
-      cashflow: {
-        simArea: 10,
-        tbsPrice: 2850,
-        yieldHa: 1.6,
-        totalTon: 16,
-        costFert: 550000,
-        costWeed: 220000,
-        costHarvest: 250,
-        costTransport: 180,
-        costOverhead: 2500000
-      }
+      cashflow: { ...DEFAULT_CASHFLOW }
     };
 
     let map = null;
     let mapLoaded = false;
+    let mapLayerEventsBound = false;
     let orbitAnimId = null;
     let stagingMarkers = [];
+    let treesVersion = 0;
+    let spacingCache = { version: -1, avgSpacingM: null };
+    let saveDebounceTimer = null;
+
+    function markTreesDirty() {
+      treesVersion++;
+    }
 
     /* =========================================================
        3. IMAGE FAST FADE-IN & SCROLL REVEAL
     ========================================================= */
     function initVisualMotion() {
-      document.querySelectorAll(".photo-stage img").forEach((img) => {
-        if (img.complete && img.naturalWidth > 0) {
-          img.classList.add("is-loaded");
-        } else {
-          img.addEventListener("load", () => img.classList.add("is-loaded"), { once: true });
+      registerIndonesiaProj4();
+      initInteractiveAnimations();
+
+      const searchInput = document.getElementById("searchLocationInput");
+      if (searchInput) {
+        searchInput.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter") {
+            ev.preventDefault();
+            searchLocation();
+          }
+        });
+      }
+
+      ["advancedModal", "resetModal"].forEach((id) => {
+        const backdrop = document.getElementById(id);
+        if (backdrop) {
+          backdrop.addEventListener("click", (ev) => {
+            if (ev.target === backdrop) backdrop.classList.remove("is-open");
+          });
+        }
+      });
+      document.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape") {
+          closeAdvancedModal();
+          closeResetModal();
         }
       });
 
-      const reveals = document.querySelectorAll(".reveal");
-      if ("IntersectionObserver" in window) {
-        const io = new IntersectionObserver((entries) => {
-          entries.forEach((e) => {
-            if (e.isIntersecting) {
-              e.target.classList.add("is-visible");
-              io.unobserve(e.target);
-            }
-          });
-        }, { rootMargin: "60px 0px", threshold: 0.05 });
-        reveals.forEach((el) => io.observe(el));
-      } else {
-        reveals.forEach((el) => el.classList.add("is-visible"));
-      }
-
-      initInteractiveAnimations();
       const pre = document.getElementById("configReadonlyPre");
       if (pre) pre.textContent = JSON.stringify({ assets: DIGIPALM_PERMANENT_ASSETS, config: DIGIPALM_CONFIG_BACKUP }, null, 2);
     }
@@ -1646,7 +1708,7 @@
           btnBack.classList.remove("hidden");
           btnOpen.classList.add("hidden");
           navLinks.classList.add("lg:hidden");
-          window.scrollTo({ top: 0, behavior: "instant" });
+          window.scrollTo(0, 0);
           requestAnimationFrame(() => {
             ensureMapReady();
             recalculateCashflow();
@@ -1750,7 +1812,10 @@
         navMap.forEach((_, sec) => spy.observe(sec));
       }
 
-      if (prefersReduced) return;
+      if (prefersReduced) {
+        document.querySelectorAll(".reveal, .dp-stagger-grid").forEach((el) => el.classList.add("is-visible"));
+        return;
+      }
 
       // 3. Stagger reveal for feature & card grids
       document.documentElement.classList.add("dp-anim-ready");
@@ -1851,6 +1916,7 @@
         mapLoaded = true;
         setupVectorLayers();
         refreshMapData();
+        refreshDrawLayer();
         updateHud();
       });
 
@@ -1891,11 +1957,6 @@
             "line-width": ["case", ["==", ["get", "active"], true], 2.8, 1.8]
           }
         });
-        map.on("click", "blocks-fill", (e) => {
-          if (state.mapMode !== "nav") return;
-          const bid = e.features[0]?.properties?.id;
-          if (bid) selectBlock(bid);
-        });
       }
 
       if (!map.getSource("draw-src")) {
@@ -1916,6 +1977,15 @@
             "circle-stroke-color": "#102018",
             "circle-stroke-width": 1.2
           }
+        });
+      }
+
+      if (!mapLayerEventsBound) {
+        mapLayerEventsBound = true;
+        map.on("click", "blocks-fill", (e) => {
+          if (state.mapMode !== "nav") return;
+          const bid = e.features[0]?.properties?.id;
+          if (bid) selectBlock(bid);
         });
         map.on("click", "trees-circle", (e) => {
           if (state.mapMode !== "nav") return;
@@ -2014,6 +2084,7 @@
       btn.classList.add("is-loading");
       try {
         const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=id&q=${encodeURIComponent(q)}`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         if (data && data.length) {
           map.flyTo({ center: [parseFloat(data[0].lon), parseFloat(data[0].lat)], zoom: 15.8, pitch: 20, duration: 1300 });
@@ -2058,27 +2129,43 @@
       refreshDrawLayer();
     }
 
+    function updateDrawStatusText() {
+      const statusEl = document.getElementById("drawStatusText");
+      if (!statusEl) return;
+      if (state.mapMode === "polygon") {
+        const n = state.drawingCoords.length;
+        if (n === 0) {
+          statusEl.textContent = "Klik titik sudut batas kebun di peta (minimal 3 titik), lalu klik Selesai & Simpan Blok.";
+        } else if (n >= 3) {
+          const poly = turf.polygon([[...state.drawingCoords, state.drawingCoords[0]]]);
+          const ha = turf.area(poly) / 10000;
+          statusEl.textContent = `${n} sudut ditandai · Estimasi luas: ${ha.toFixed(2)} Ha`;
+        } else {
+          statusEl.textContent = `${n} sudut ditandai (butuh minimal 3 titik).`;
+        }
+      } else if (state.mapMode === "ruler") {
+        if (state.rulerCoords.length >= 2) {
+          const line = turf.lineString(state.rulerCoords);
+          const distM = turf.length(line, { units: "kilometers" }) * 1000;
+          statusEl.textContent =
+            distM >= 1000 ? `Total Jarak Geodesik: ${(distM / 1000).toFixed(3)} km (${distM.toFixed(1)} m)` : `Total Jarak Geodesik: ${distM.toFixed(1)} m`;
+        } else if (state.rulerCoords.length === 1) {
+          statusEl.textContent = "1 titik awal ditandai. Klik titik berikutnya untuk mengukur jarak geodesik.";
+        } else {
+          statusEl.textContent = "Klik 2 titik atau lebih di peta untuk mengukur jarak geodesik aktual.";
+        }
+      }
+    }
+
     function handleMapClick(e) {
       const lngLat = [e.lngLat.lng, e.lngLat.lat];
       if (state.mapMode === "polygon") {
         state.drawingCoords.push(lngLat);
-        const n = state.drawingCoords.length;
-        if (n >= 3) {
-          const poly = turf.polygon([[...state.drawingCoords, state.drawingCoords[0]]]);
-          const ha = turf.area(poly) / 10000;
-          document.getElementById("drawStatusText").textContent = `${n} sudut ditandai · Estimasi luas: ${ha.toFixed(2)} Ha`;
-        } else {
-          document.getElementById("drawStatusText").textContent = `${n} sudut ditandai (butuh minimal 3 titik).`;
-        }
+        updateDrawStatusText();
         refreshDrawLayer();
       } else if (state.mapMode === "ruler") {
         state.rulerCoords.push(lngLat);
-        if (state.rulerCoords.length >= 2) {
-          const line = turf.lineString(state.rulerCoords);
-          const distM = turf.length(line, { units: "kilometers" }) * 1000;
-          document.getElementById("drawStatusText").textContent =
-            distM >= 1000 ? `Total Jarak Geodesik: ${(distM / 1000).toFixed(3)} km (${distM.toFixed(1)} m)` : `Total Jarak Geodesik: ${distM.toFixed(1)} m`;
-        }
+        updateDrawStatusText();
         refreshDrawLayer();
       } else if (state.mapMode === "tree") {
         if (!state.activeBlockId) {
@@ -2086,13 +2173,14 @@
           return;
         }
         const blk = state.blocks.find((b) => b.id === state.activeBlockId);
+        if (!blk) return;
         const poly = turf.polygon([[...blk.coords, blk.coords[0]]]);
         if (!turf.booleanPointInPolygon(turf.point(lngLat), poly)) {
           showAiMessage("Titik berada di luar poligon blok aktif. Klik di dalam batas blok.", "warn");
           return;
         }
         state.trees.push({
-          id: `DP-${String(state.trees.length + 1).padStart(4, "0")}`,
+          id: `DP-${String(getNextTreeNumber()).padStart(4, "0")}`,
           blockId: blk.id,
           lat: lngLat[1],
           lng: lngLat[0],
@@ -2100,6 +2188,7 @@
           confidence: 100,
           status: "Terverifikasi"
         });
+        markTreesDirty();
         saveWorkspace();
         refreshAllUI();
       }
@@ -2108,6 +2197,7 @@
     function undoDrawingPoint() {
       if (state.mapMode === "polygon") state.drawingCoords.pop();
       if (state.mapMode === "ruler") state.rulerCoords.pop();
+      updateDrawStatusText();
       refreshDrawLayer();
     }
 
@@ -2122,9 +2212,18 @@
       }
       const ring = [...state.drawingCoords, state.drawingCoords[0]];
       const poly = turf.polygon([ring]);
+      const kinks = turf.kinks(poly);
+      if (kinks && kinks.features && kinks.features.length > 0) {
+        showAiMessage("Garis batas kebun saling berpotongan (self-intersecting). Gunakan 'Batal 1 Titik' agar bentuk poligon valid.", "warn");
+        return;
+      }
       const areaHa = turf.area(poly) / 10000;
+      if (areaHa < 0.001) {
+        showAiMessage("Luas poligon terlalu kecil (< 10 m²). Tandai batas kebun yang lebih luas.", "warn");
+        return;
+      }
       const perimeterM = turf.length(turf.lineString(ring), { units: "kilometers" }) * 1000;
-      const num = String(state.blocks.length + 1).padStart(2, "0");
+      const num = String(getNextBlockNumber()).padStart(2, "0");
       const block = {
         id: `BLK-${Date.now().toString(36)}`,
         name: `Blok ${num}`,
@@ -2165,7 +2264,12 @@
       state.blocks = state.blocks.filter((b) => b.id !== id);
       state.trees = state.trees.filter((t) => t.blockId !== id);
       state.stagingTrees = state.stagingTrees.filter((t) => t.blockId !== id);
+      if (state.inspectIndex >= state.stagingTrees.length) state.inspectIndex = state.stagingTrees.length - 1;
       if (state.activeBlockId === id) state.activeBlockId = state.blocks[0]?.id || null;
+      markTreesDirty();
+      renderStagingMarkers();
+      updateStagingUI(null);
+      if (!state.stagingTrees.length) document.getElementById("stagingInspectBox").classList.add("hidden");
       saveWorkspace();
       refreshAllUI();
     }
@@ -2257,15 +2361,24 @@
 
     function auditImageQuality(imgData, gsd) {
       const { data, width, height } = imgData;
-      let brightPixels = 0, lapSum = 0, lapCount = 0;
+      let brightPixels = 0, validPixels = 0, lapSum = 0, lapCount = 0;
       const step = Math.max(1, Math.floor((width * height) / 40000));
       for (let i = 0; i < data.length; i += 4 * step) {
+        if (data[i + 3] < 128) continue;
+        validPixels++;
         if (data[i] > 230 && data[i + 1] > 230 && data[i + 2] > 230) brightPixels++;
       }
-      const cloudPct = (brightPixels / (data.length / (4 * step))) * 100;
+      const cloudPct = validPixels ? (brightPixels / validPixels) * 100 : 100;
       for (let y = 1; y < height - 1; y += 4) {
         for (let x = 1; x < width - 1; x += 4) {
           const idx = (y * width + x) * 4;
+          if (
+            data[idx + 3] < 128 ||
+            data[idx - 1] < 128 ||
+            data[idx + 7] < 128 ||
+            data[idx - width * 4 + 3] < 128 ||
+            data[idx + width * 4 + 3] < 128
+          ) continue;
           const gC = data[idx + 1];
           const lap = Math.abs(4 * gC - data[idx - 3] - data[idx + 5] - data[idx - width * 4 + 1] - data[idx + width * 4 + 1]);
           lapSum += lap;
@@ -2279,38 +2392,33 @@
       return { gsd, cloudPct, sharpness, label };
     }
 
-    function runMultiScalePalmDetector(canvas, gsd, pixelToLngLat, poly) {
-      const ctx = canvas.getContext("2d", { willReadFrequently: true });
-      const { width, height } = canvas;
-      const imgData = ctx.getImageData(0, 0, width, height);
-      const d = imgData.data;
-
-      // Vegetation Crown Score (distinct from bare soil, roof, shadow; calibrated for Elaeis guineensis)
+    function computeMultiScaleCandidatesFromPixels(d, width, height, gsd) {
       const score = new Float32Array(width * height);
       for (let i = 0, p = 0; i < d.length; i += 4, p++) {
+        if (d[i + 3] < 128) { score[p] = 0; continue; }
         const r = d[i] / 255, g = d[i + 1] / 255, b = d[i + 2] / 255;
         const vari = (g - r) / (g + r - b + 0.001);
         const exg = 2 * g - r - b;
         const lum = 0.299 * r + 0.587 * g + 0.114 * b;
         const isBrightCloud = r > 0.88 && g > 0.88 && b > 0.88;
         const isDarkShadow = lum < 0.09;
-        score[p] = (!isBrightCloud && !isDarkShadow && exg > 0.04 && vari > 0.02) ? Math.max(0, exg * 1.4 + vari * 0.4 + lum * 0.25) : 0;
+        score[p] = (!isBrightCloud && !isDarkShadow && exg > 0.04 && vari > 0.02)
+          ? Math.max(0, exg * 1.4 + vari * 0.4 + lum * 0.25)
+          : 0;
       }
 
-      // Physical crown radius in pixels (~3.2m - 4.2m radius for mature palm)
-      const radPx = Math.max(3, Math.min(18, Math.round(3.3 / Math.max(0.15, gsd))));
-      const outerPx = Math.max(radPx + 2, Math.round(radPx * 1.6));
-      const stride = Math.max(2, Math.floor(radPx / 2));
-
-      // Integral image for fast DoG crown-vs-surround contrast
       const sat = new Float64Array((width + 1) * (height + 1));
       for (let y = 1; y <= height; y++) {
         let rowSum = 0;
+        const rowOff = (y - 1) * width;
+        const satRow = y * (width + 1);
+        const satPrev = (y - 1) * (width + 1);
         for (let x = 1; x <= width; x++) {
-          rowSum += score[(y - 1) * width + (x - 1)];
-          sat[y * (width + 1) + x] = sat[(y - 1) * (width + 1) + x] + rowSum;
+          rowSum += score[rowOff + (x - 1)];
+          sat[satRow + x] = sat[satPrev + x] + rowSum;
         }
       }
+
       const boxMean = (cx, cy, r) => {
         const x1 = Math.max(0, cx - r), y1 = Math.max(0, cy - r);
         const x2 = Math.min(width, cx + r + 1), y2 = Math.min(height, cy + r + 1);
@@ -2318,49 +2426,248 @@
         return (sat[y2 * (width + 1) + x2] - sat[y1 * (width + 1) + x2] - sat[y2 * (width + 1) + x1] + sat[y1 * (width + 1) + x1]) / area;
       };
 
+      const maxRad = Math.max(3, Math.floor(Math.min(width, height) / 6));
+      const safeGsd = Math.max(0.03, gsd);
+      const rawRadii = [2.5, 3.3, 4.2].map((rm) => Math.max(3, Math.min(maxRad, Math.round(rm / safeGsd))));
+      const radii = [...new Set(rawRadii)];
       const candidates = [];
-      for (let y = outerPx; y < height - outerPx; y += stride) {
-        for (let x = outerPx; x < width - outerPx; x += stride) {
-          const cVal = score[y * width + x];
-          if (cVal < 0.14) continue;
-          const inner = boxMean(x, y, radPx);
-          const outer = boxMean(x, y, outerPx);
-          const dog = inner - outer * 0.82;
-          if (dog <= 0.035) continue;
 
-          // Radial frond symmetry check (8 directions)
-          let frondHits = 0;
-          for (let a = 0; a < 8; a++) {
-            const ang = (a * Math.PI) / 4;
-            const fx = Math.round(x + Math.cos(ang) * radPx * 0.85);
-            const fy = Math.round(y + Math.sin(ang) * radPx * 0.85);
-            if (score[fy * width + fx] > 0.08) frondHits++;
+      for (const radPx of radii) {
+        const outerPx = Math.min(Math.floor(Math.min(width, height) / 2) - 1, Math.max(radPx + 2, Math.round(radPx * 1.6)));
+        if (outerPx <= radPx) continue;
+        const stride = Math.max(2, Math.floor(radPx / 2.2));
+        for (let y = outerPx; y < height - outerPx; y += stride) {
+          for (let x = outerPx; x < width - outerPx; x += stride) {
+            const cVal = score[y * width + x];
+            if (cVal < 0.14) continue;
+            const inner = boxMean(x, y, radPx);
+            const outer = boxMean(x, y, outerPx);
+            const dog = inner - outer * 0.82;
+            if (dog <= 0.035) continue;
+
+            let frondHits = 0;
+            for (let a = 0; a < 8; a++) {
+              const ang = (a * Math.PI) / 4;
+              const fx = Math.round(x + Math.cos(ang) * radPx * 0.85);
+              const fy = Math.round(y + Math.sin(ang) * radPx * 0.85);
+              if (fx >= 0 && fx < width && fy >= 0 && fy < height && score[fy * width + fx] > 0.08) frondHits++;
+            }
+            if (frondHits < 5) continue;
+
+            const conf = Math.min(97, Math.round(58 + dog * 140 + (frondHits - 5) * 4));
+            candidates.push({ x, y, conf });
           }
-          if (frondHits < 5) continue;
-
-          const conf = Math.min(97, Math.round(58 + dog * 140 + (frondHits - 5) * 4));
-          candidates.push({ x, y, conf });
         }
       }
+      candidates.sort((a, b) => b.conf - a.conf);
+      return candidates;
+    }
 
-      // Physical Metric NMS (minimum 5.4 meters between palm crowns)
+    function applyMetricNmsAndClip(candidates, pixelToLngLat, poly, minDistM = 5.4) {
       candidates.sort((a, b) => b.conf - a.conf);
       const kept = [];
-      const minDistKm = 0.0054;
-      for (const c of candidates) {
+      for (let i = 0; i < candidates.length; i++) {
+        const c = candidates[i];
         const ll = pixelToLngLat(c.x, c.y);
-        const pt = turf.point(ll);
-        if (!turf.booleanPointInPolygon(pt, poly)) continue;
+        if (!isFinite(ll[0]) || !isFinite(ll[1])) continue;
+        if (!turf.booleanPointInPolygon(turf.point(ll), poly)) continue;
         let tooClose = false;
-        for (const k of kept) {
-          if (turf.distance(pt, k.pt, { units: "kilometers" }) < minDistKm) {
+        for (let j = 0; j < kept.length; j++) {
+          if (haversineMeters(ll[1], ll[0], kept[j].lat, kept[j].lng) < minDistM) {
             tooClose = true;
             break;
           }
         }
-        if (!tooClose) kept.push({ lng: ll[0], lat: ll[1], conf: c.conf, pt });
+        if (!tooClose) kept.push({ lng: ll[0], lat: ll[1], conf: c.conf });
       }
       return kept;
+    }
+
+    async function runMultiScalePalmDetector(canvas, gsd, pixelToLngLat, poly) {
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      const { width, height } = canvas;
+      const imgData = ctx.getImageData(0, 0, width, height);
+
+      let candidates = null;
+      if (typeof Worker !== "undefined" && typeof Blob !== "undefined") {
+        try {
+          const workerCode = `self.onmessage = function(e) {
+            const { buffer, width, height, gsd } = e.data;
+            const d = new Uint8ClampedArray(buffer);
+            const run = ${computeMultiScaleCandidatesFromPixels.toString()};
+            const out = run(d, width, height, gsd);
+            self.postMessage(out);
+          };`;
+          const blob = new Blob([workerCode], { type: "application/javascript" });
+          const workerUrl = URL.createObjectURL(blob);
+          candidates = await new Promise((resolve, reject) => {
+            const w = new Worker(workerUrl);
+            const copy = new Uint8ClampedArray(imgData.data);
+            w.onmessage = (ev) => { w.terminate(); URL.revokeObjectURL(workerUrl); resolve(ev.data); };
+            w.onerror = (err) => { w.terminate(); URL.revokeObjectURL(workerUrl); reject(err); };
+            w.postMessage({ buffer: copy.buffer, width, height, gsd }, [copy.buffer]);
+          });
+        } catch {
+          candidates = null;
+        }
+      }
+      if (!candidates) {
+        await new Promise((r) => setTimeout(r, 0));
+        candidates = computeMultiScaleCandidatesFromPixels(imgData.data, width, height, gsd);
+      }
+      return applyMetricNmsAndClip(candidates, pixelToLngLat, poly, 5.4);
+    }
+
+    function decodeYoloOnnxOutput(tensor, inputW, inputH, confThreshold = 0.28) {
+      const dims = tensor.dims || [];
+      const data = tensor.data;
+      const boxes = [];
+      if (dims.length < 2) return boxes;
+
+      const d1 = dims.length === 3 ? dims[1] : dims[0];
+      const d2 = dims.length === 3 ? dims[2] : dims[1];
+
+      // Case A: End-to-end NMS [1, N, 6] -> [x1, y1, x2, y2, score, cls]
+      if (d2 === 6 && d1 > 0) {
+        for (let i = 0; i < d1; i++) {
+          const off = i * 6;
+          const score = data[off + 4];
+          if (score < confThreshold) continue;
+          let x1 = data[off], y1 = data[off + 1], x2 = data[off + 2], y2 = data[off + 3];
+          if (Math.max(x1, y1, x2, y2) <= 1.5) {
+            x1 *= inputW; x2 *= inputW; y1 *= inputH; y2 *= inputH;
+          }
+          boxes.push({ cx: (x1 + x2) / 2, cy: (y1 + y2) / 2, conf: Math.min(99, Math.round(score * 100)) });
+        }
+        return boxes;
+      }
+
+      // Case B: YOLOv8 / YOLOv11 transposed [1, 4+C, N] where d1 < d2
+      if (d1 >= 5 && d1 < d2) {
+        const numPreds = d2;
+        const numClasses = d1 - 4;
+        for (let i = 0; i < numPreds; i++) {
+          let maxScore = 0;
+          for (let c = 0; c < numClasses; c++) {
+            const s = data[(4 + c) * numPreds + i];
+            if (s > maxScore) maxScore = s;
+          }
+          if (maxScore < confThreshold) continue;
+          let cx = data[i];
+          let cy = data[numPreds + i];
+          const bw = data[2 * numPreds + i];
+          const bh = data[3 * numPreds + i];
+          if (Math.max(cx, cy, bw, bh) <= 1.5) {
+            cx *= inputW;
+            cy *= inputH;
+          }
+          boxes.push({ cx, cy, conf: Math.min(99, Math.round(maxScore * 100)) });
+        }
+        return boxes;
+      }
+
+      // Case C: YOLOv5 [1, N, 5+C] where d2 >= 5
+      if (d2 >= 5) {
+        const numPreds = d1;
+        const stride = d2;
+        for (let i = 0; i < numPreds; i++) {
+          const off = i * stride;
+          const obj = data[off + 4];
+          if (obj < confThreshold) continue;
+          let score = obj;
+          if (stride > 5) {
+            let maxCls = 0;
+            for (let c = 5; c < stride; c++) {
+              if (data[off + c] > maxCls) maxCls = data[off + c];
+            }
+            score = obj * maxCls;
+          }
+          if (score < confThreshold) continue;
+          let cx = data[off], cy = data[off + 1];
+          const bw = data[off + 2], bh = data[off + 3];
+          if (Math.max(cx, cy, bw, bh) <= 1.5) {
+            cx *= inputW;
+            cy *= inputH;
+          }
+          boxes.push({ cx, cy, conf: Math.min(99, Math.round(score * 100)) });
+        }
+      }
+      return boxes;
+    }
+
+    async function runOnnxPalmDetector(session, canvas, pixelToLngLat, poly) {
+      const inputName = session.inputNames[0];
+      let inputH = 640, inputW = 640;
+      const meta = session.inputMetadata?.[inputName];
+      if (meta && Array.isArray(meta.dimensions) && meta.dimensions.length === 4) {
+        const mh = Number(meta.dimensions[2]);
+        const mw = Number(meta.dimensions[3]);
+        if (mh > 32 && mh <= 2048) inputH = mh;
+        if (mw > 32 && mw <= 2048) inputW = mw;
+      }
+
+      const tileCanvas = document.createElement("canvas");
+      tileCanvas.width = inputW;
+      tileCanvas.height = inputH;
+      const tCtx = tileCanvas.getContext("2d", { willReadFrequently: true });
+
+      const stepX = Math.max(128, Math.round(inputW * 0.8));
+      const stepY = Math.max(128, Math.round(inputH * 0.8));
+      const tiles = [];
+      if (canvas.width <= inputW && canvas.height <= inputH) {
+        tiles.push({ sx: 0, sy: 0, sw: canvas.width, sh: canvas.height });
+      } else {
+        for (let sy = 0; sy < canvas.height; sy += stepY) {
+          for (let sx = 0; sx < canvas.width; sx += stepX) {
+            const sw = Math.min(inputW, canvas.width - sx);
+            const sh = Math.min(inputH, canvas.height - sy);
+            tiles.push({ sx, sy, sw, sh });
+            if (sx + inputW >= canvas.width) break;
+          }
+          if (sy + inputH >= canvas.height) break;
+        }
+      }
+
+      const rawCandidates = [];
+      const planeSize = inputW * inputH;
+      const floatData = new Float32Array(3 * planeSize);
+
+      for (let ti = 0; ti < tiles.length; ti++) {
+        const { sx, sy, sw, sh } = tiles[ti];
+        const scale = Math.min(inputW / sw, inputH / sh);
+        const drawW = Math.round(sw * scale);
+        const drawH = Math.round(sh * scale);
+        const padX = Math.floor((inputW - drawW) / 2);
+        const padY = Math.floor((inputH - drawH) / 2);
+
+        tCtx.fillStyle = "rgb(114,114,114)";
+        tCtx.fillRect(0, 0, inputW, inputH);
+        tCtx.drawImage(canvas, sx, sy, sw, sh, padX, padY, drawW, drawH);
+
+        const px = tCtx.getImageData(0, 0, inputW, inputH).data;
+        for (let p = 0, i = 0; p < planeSize; p++, i += 4) {
+          floatData[p] = px[i] / 255;
+          floatData[planeSize + p] = px[i + 1] / 255;
+          floatData[2 * planeSize + p] = px[i + 2] / 255;
+        }
+
+        const inputTensor = new ort.Tensor("float32", floatData, [1, 3, inputH, inputW]);
+        const outputs = await session.run({ [inputName]: inputTensor });
+        const outTensor = outputs[session.outputNames[0]] || Object.values(outputs)[0];
+        if (outTensor) {
+          const decoded = decodeYoloOnnxOutput(outTensor, inputW, inputH, 0.28);
+          for (let k = 0; k < decoded.length; k++) {
+            const ox = sx + (decoded[k].cx - padX) / scale;
+            const oy = sy + (decoded[k].cy - padY) / scale;
+            if (ox >= sx && ox <= sx + sw && oy >= sy && oy <= sy + sh) {
+              rawCandidates.push({ x: ox, y: oy, conf: decoded[k].conf });
+            }
+          }
+        }
+        await new Promise((r) => setTimeout(r, 0));
+      }
+
+      return applyMetricNmsAndClip(rawCandidates, pixelToLngLat, poly, 5.4);
     }
 
     async function runOneClickAiDetection() {
@@ -2370,9 +2677,15 @@
         return;
       }
       const blk = state.blocks.find((b) => b.id === state.activeBlockId);
+      if (!blk) return;
       const poly = turf.polygon([[...blk.coords, blk.coords[0]]]);
       btn.classList.add("is-loading");
       document.getElementById("aiMessageBox").classList.add("hidden");
+      state.stagingTrees = [];
+      state.inspectIndex = -1;
+      renderStagingMarkers();
+      document.getElementById("aiStagingBox").classList.add("hidden");
+      document.getElementById("stagingInspectBox").classList.add("hidden");
 
       try {
         setAiProgress(1, "Memeriksa area kebun...");
@@ -2384,13 +2697,12 @@
           const [w, s, e, n] = state.orthoOverlay.bounds;
           const orthoPoly = turf.bboxPolygon([w, s, e, n]);
           if (turf.booleanIntersects(poly, orthoPoly)) {
+            const corners = state.orthoOverlay.corners || [[w, n], [e, n], [e, s], [w, s]];
             sourceObj = {
               canvas: state.orthoOverlay.canvas,
               gsd: state.orthoOverlay.gsd,
-              pixelToLngLat: (px, py) => [
-                w + (px / state.orthoOverlay.canvas.width) * (e - w),
-                n - (py / state.orthoOverlay.canvas.height) * (n - s)
-              ]
+              pixelToLngLat: (px, py) =>
+                pixelToLngLatFromCorners(px, py, state.orthoOverlay.canvas.width, state.orthoOverlay.canvas.height, corners)
             };
           }
         }
@@ -2412,15 +2724,20 @@
           const resp = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ image: b64 }) });
           if (!resp.ok) throw new Error(`Server AI mengembalikan status ${resp.status}.`);
           const json = await resp.json();
-          detections = (json.detections || []).map((det) => {
-            const ll = sourceObj.pixelToLngLat(det.cx, det.cy);
-            return { lng: ll[0], lat: ll[1], conf: Math.round((det.confidence || 0.8) * 100) };
-          }).filter((d) => turf.booleanPointInPolygon(turf.point([d.lng, d.lat]), poly));
+          const rawList = Array.isArray(json.detections) ? json.detections : [];
+          const restCandidates = rawList
+            .map((det) => ({
+              x: Number(det.cx ?? det.x),
+              y: Number(det.cy ?? det.y),
+              conf: Math.min(99, Math.max(1, Math.round((Number(det.confidence ?? det.score ?? 0.8)) * (Number(det.confidence ?? det.score ?? 0.8) <= 1 ? 100 : 1))))
+            }))
+            .filter((d) => isFinite(d.x) && isFinite(d.y));
+          detections = applyMetricNmsAndClip(restCandidates, sourceObj.pixelToLngLat, poly, 5.4);
         } else if (engine === "onnx") {
           if (!state.onnxSession) throw new Error("File bobot model .onnx belum dimuat di Pengaturan Lanjutan.");
-          detections = runMultiScalePalmDetector(sourceObj.canvas, sourceObj.gsd, sourceObj.pixelToLngLat, poly);
+          detections = await runOnnxPalmDetector(state.onnxSession, sourceObj.canvas, sourceObj.pixelToLngLat, poly);
         } else {
-          detections = runMultiScalePalmDetector(sourceObj.canvas, sourceObj.gsd, sourceObj.pixelToLngLat, poly);
+          detections = await runMultiScalePalmDetector(sourceObj.canvas, sourceObj.gsd, sourceObj.pixelToLngLat, poly);
         }
 
         setAiProgress(4, "Menghitung hasil deteksi...");
@@ -2522,16 +2839,18 @@
 
     function confirmAllStaging() {
       if (!state.stagingTrees.length) return;
-      const startIdx = state.trees.length;
-      state.stagingTrees.forEach((t, i) => {
+      let nextNum = getNextTreeNumber();
+      state.stagingTrees.forEach((t) => {
         state.trees.push({
           ...t,
-          id: `DP-${String(startIdx + i + 1).padStart(4, "0")}`,
+          id: `DP-${String(nextNum++).padStart(4, "0")}`,
           status: "Terverifikasi"
         });
       });
       const count = state.stagingTrees.length;
       state.stagingTrees = [];
+      state.inspectIndex = -1;
+      markTreesDirty();
       renderStagingMarkers();
       document.getElementById("aiStagingBox").classList.add("hidden");
       document.getElementById("stagingInspectBox").classList.add("hidden");
@@ -2543,27 +2862,93 @@
     /* =========================================================
        8. AGRONOMIC GEODESIC SPACING & OPTIMALITY ENGINE
     ========================================================= */
-    function computeAgronomicMetrics() {
-      const totalAreaHa = state.blocks.reduce((s, b) => s + b.areaHa, 0);
-      const totalTrees = state.trees.length;
-      const density = totalAreaHa > 0 ? totalTrees / totalAreaHa : 0;
+    function computeAvgSpacingMeters(trees) {
+      const n = trees.length;
+      if (n < 2) return null;
+      if (spacingCache.version === treesVersion) return spacingCache.avgSpacingM;
 
-      // Nearest-neighbor geodesic distance across confirmed trees
       let avgSpacingM = null;
-      if (totalTrees >= 2) {
+      if (n <= 64) {
         let sumM = 0;
-        const pts = state.trees.map((t) => turf.point([t.lng, t.lat]));
-        for (let i = 0; i < pts.length; i++) {
+        for (let i = 0; i < n; i++) {
           let best = Infinity;
-          for (let j = 0; j < pts.length; j++) {
+          for (let j = 0; j < n; j++) {
             if (i === j) continue;
-            const d = turf.distance(pts[i], pts[j], { units: "kilometers" }) * 1000;
+            const d = haversineMeters(trees[i].lat, trees[i].lng, trees[j].lat, trees[j].lng);
             if (d < best) best = d;
           }
           if (best < Infinity) sumM += best;
         }
-        avgSpacingM = sumM / pts.length;
+        avgSpacingM = sumM / n;
+      } else {
+        // Spatial-hash grid O(N) average time with exact Haversine geodesic distance
+        let meanLat = 0;
+        for (let i = 0; i < n; i++) meanLat += trees[i].lat;
+        meanLat /= n;
+
+        const cellM = 16;
+        const mPerDegLat = 111320;
+        const mPerDegLng = Math.max(1000, 111320 * Math.cos((meanLat * Math.PI) / 180));
+        const grid = new Map();
+        const cellCoords = new Int32Array(n * 2);
+
+        for (let i = 0; i < n; i++) {
+          const gx = Math.floor((trees[i].lng * mPerDegLng) / cellM);
+          const gy = Math.floor((trees[i].lat * mPerDegLat) / cellM);
+          cellCoords[i * 2] = gx;
+          cellCoords[i * 2 + 1] = gy;
+          const key = `${gx},${gy}`;
+          let bucket = grid.get(key);
+          if (!bucket) { bucket = []; grid.set(key, bucket); }
+          bucket.push(i);
+        }
+
+        let sumM = 0;
+        const maxRing = 24;
+        for (let i = 0; i < n; i++) {
+          const gx = cellCoords[i * 2];
+          const gy = cellCoords[i * 2 + 1];
+          const lat1 = trees[i].lat;
+          const lng1 = trees[i].lng;
+          let best = Infinity;
+
+          for (let r = 0; r <= maxRing; r++) {
+            if (best < Infinity && (r - 1) * cellM > best) break;
+            for (let dx = -r; dx <= r; dx++) {
+              for (let dy = -r; dy <= r; dy++) {
+                if (r > 0 && Math.abs(dx) !== r && Math.abs(dy) !== r) continue;
+                const bucket = grid.get(`${gx + dx},${gy + dy}`);
+                if (!bucket) continue;
+                for (let b = 0; b < bucket.length; b++) {
+                  const j = bucket[b];
+                  if (j === i) continue;
+                  const d = haversineMeters(lat1, lng1, trees[j].lat, trees[j].lng);
+                  if (d < best) best = d;
+                }
+              }
+            }
+          }
+          if (best === Infinity) {
+            for (let j = 0; j < n; j++) {
+              if (j === i) continue;
+              const d = haversineMeters(lat1, lng1, trees[j].lat, trees[j].lng);
+              if (d < best) best = d;
+            }
+          }
+          if (best < Infinity) sumM += best;
+        }
+        avgSpacingM = sumM / n;
       }
+
+      spacingCache = { version: treesVersion, avgSpacingM };
+      return avgSpacingM;
+    }
+
+    function computeAgronomicMetrics(includeSpacing = true) {
+      const totalAreaHa = state.blocks.reduce((s, b) => s + b.areaHa, 0);
+      const totalTrees = state.trees.length;
+      const density = totalAreaHa > 0 ? totalTrees / totalAreaHa : 0;
+      const avgSpacingM = includeSpacing ? computeAvgSpacingMeters(state.trees) : spacingCache.avgSpacingM;
 
       const regCapacity = Math.round(totalAreaHa * DIGIPALM_CONFIG_BACKUP.regulatoryStandard.densityPerHa);
       let optimalityPct = 0;
@@ -2587,7 +2972,7 @@
        9. NERACA KAS & 3-PATH EXPANSION ADVISOR
     ========================================================= */
     function getActiveCashArea() {
-      const m = computeAgronomicMetrics();
+      const m = computeAgronomicMetrics(false);
       const banner = document.getElementById("cashSimBanner");
       if (m.totalAreaHa > 0) {
         banner.classList.add("hidden");
@@ -2601,22 +2986,28 @@
 
     function syncTonaseFromYield() {
       const { areaHa } = getActiveCashArea();
-      const y = parseFloat(document.getElementById("inYieldHa").value) || 0;
+      const y = Math.max(0, parseFloat(document.getElementById("inYieldHa").value) || 0);
       document.getElementById("inTotalTon").value = (y * areaHa).toFixed(2);
       recalculateCashflow();
     }
 
     function syncYieldFromTonase() {
       const { areaHa } = getActiveCashArea();
-      const ton = parseFloat(document.getElementById("inTotalTon").value) || 0;
+      const ton = Math.max(0, parseFloat(document.getElementById("inTotalTon").value) || 0);
       document.getElementById("inYieldHa").value = areaHa > 0 ? (ton / areaHa).toFixed(2) : "0";
-      recalculateCashflow();
+      recalculateCashflow({ preserveTonInput: true });
+    }
+
+    function syncSeasonButtons() {
+      const btnStable = document.getElementById("btnSeasonStable");
+      const btnTrek = document.getElementById("btnSeasonTrek");
+      if (btnStable) btnStable.classList.toggle("is-active", state.seasonMode === "stable");
+      if (btnTrek) btnTrek.classList.toggle("is-active", state.seasonMode === "seasonal");
     }
 
     function setSeasonMode(mode) {
-      state.seasonMode = mode;
-      document.getElementById("btnSeasonStable").classList.toggle("is-active", mode === "stable");
-      document.getElementById("btnSeasonTrek").classList.toggle("is-active", mode === "seasonal");
+      state.seasonMode = mode === "seasonal" ? "seasonal" : "stable";
+      syncSeasonButtons();
       recalculateCashflow();
     }
 
@@ -2624,18 +3015,22 @@
       return "Rp " + Math.round(n).toLocaleString("id-ID");
     }
 
-    function recalculateCashflow() {
+    function recalculateCashflow(opts = {}) {
       const { areaHa, isSim, metrics } = getActiveCashArea();
-      const tbsPrice = parseFloat(document.getElementById("inTbsPrice").value) || 0;
-      const yieldHa = parseFloat(document.getElementById("inYieldHa").value) || 0;
-      const totalTon = yieldHa * areaHa;
-      document.getElementById("inTotalTon").value = totalTon.toFixed(2);
+      const tbsPrice = Math.max(0, parseFloat(document.getElementById("inTbsPrice").value) || 0);
+      const yieldHa = Math.max(0, parseFloat(document.getElementById("inYieldHa").value) || 0);
+      const tonInput = document.getElementById("inTotalTon");
+      const preserveTon = Boolean(opts.preserveTonInput) || (document.activeElement && document.activeElement.id === "inTotalTon");
+      const totalTon = preserveTon ? Math.max(0, parseFloat(tonInput.value) || 0) : yieldHa * areaHa;
+      if (!preserveTon) {
+        tonInput.value = totalTon.toFixed(2);
+      }
 
-      const costFert = parseFloat(document.getElementById("inCostFert").value) || 0;
-      const costWeed = parseFloat(document.getElementById("inCostWeed").value) || 0;
-      const costHarvest = parseFloat(document.getElementById("inCostHarvest").value) || 0;
-      const costTransport = parseFloat(document.getElementById("inCostTransport").value) || 0;
-      const costOverhead = parseFloat(document.getElementById("inCostOverhead").value) || 0;
+      const costFert = Math.max(0, parseFloat(document.getElementById("inCostFert").value) || 0);
+      const costWeed = Math.max(0, parseFloat(document.getElementById("inCostWeed").value) || 0);
+      const costHarvest = Math.max(0, parseFloat(document.getElementById("inCostHarvest").value) || 0);
+      const costTransport = Math.max(0, parseFloat(document.getElementById("inCostTransport").value) || 0);
+      const costOverhead = Math.max(0, parseFloat(document.getElementById("inCostOverhead").value) || 0);
 
       state.cashflow = { simArea: areaHa, tbsPrice, yieldHa, totalTon, costFert, costWeed, costHarvest, costTransport, costOverhead };
 
@@ -2676,7 +3071,7 @@
 
       renderCashflowChart(grossRev, fixedCost, varCost);
       renderExpansionRecommendations({ areaHa, yieldHa, netProfit, rcRatio, expandFund, emergencyTarget, metrics, costFert });
-      saveWorkspace();
+      if (!opts.skipSave) scheduleSaveWorkspace();
     }
 
     function renderCashflowChart(baseRev, fixedCost, baseVar) {
@@ -2688,12 +3083,23 @@
       const annualProfit = profits.reduce((a, b) => a + b, 0);
       document.getElementById("cfAnnualProfit").textContent = fmtRp(annualProfit);
 
-      const maxVal = Math.max(1, ...profits.map((v) => Math.abs(v)));
-      const w = 620, h = 170, padL = 16, padB = 26, barW = 34, gap = 16;
+      const maxPos = Math.max(0, ...profits);
+      const maxNeg = Math.max(0, ...profits.map((v) => (v < 0 ? -v : 0)));
+      const w = 620, h = 170, padL = 16, padT = 14, padB = 26, barW = 34, gap = 16;
+      const plotH = h - padT - padB;
+      const hasNeg = maxNeg > 0;
+      const range = Math.max(1, maxPos + maxNeg);
+      const yZero = hasNeg ? Math.round(padT + (maxPos / range) * plotH) : h - padB;
+
+      const baseline = hasNeg
+        ? `<line x1="${padL - 4}" y1="${yZero}" x2="${w - padL + 4}" y2="${yZero}" stroke="#1A2F24" stroke-opacity="0.22" stroke-dasharray="3 3" />`
+        : "";
+
       const bars = profits.map((p, i) => {
-        const bh = Math.max(6, Math.round((Math.abs(p) / maxVal) * (h - padB - 24)));
+        const avail = hasNeg ? (Math.abs(p) / range) * plotH : (Math.abs(p) / Math.max(1, maxPos)) * (plotH - 10);
+        const bh = Math.max(4, Math.round(avail));
         const x = padL + i * (barW + gap);
-        const y = h - padB - bh;
+        const y = p >= 0 ? Math.max(padT, yZero - bh) : yZero;
         const fill = p >= 0 ? (i >= 5 && i <= 7 && state.seasonMode === "seasonal" ? "#C5A56A" : "#2F4A3B") : "#B91C1C";
         return `
           <rect x="${x}" y="${y}" width="${barW}" height="${bh}" rx="6" fill="${fill}" opacity="0.92">
@@ -2703,7 +3109,7 @@
       }).join("");
 
       document.getElementById("cashChartContainer").innerHTML =
-        `<svg viewBox="0 0 ${w} ${h}" class="w-full h-44">${bars}</svg>`;
+        `<svg viewBox="0 0 ${w} ${h}" class="w-full h-44">${baseline}${bars}</svg>`;
     }
 
     function renderExpansionRecommendations(d) {
@@ -2770,54 +3176,150 @@
       });
     }
 
+    function resolveGeoTiffCrs(image, selectedCrs) {
+      let geoCrs = null;
+      try {
+        const gk = image.getGeoKeys ? image.getGeoKeys() : null;
+        if (gk) {
+          if (gk.ProjectedCSTypeGeoKey && gk.ProjectedCSTypeGeoKey !== 32767) {
+            geoCrs = `EPSG:${gk.ProjectedCSTypeGeoKey}`;
+          } else if (gk.GeographicTypeGeoKey && gk.GeographicTypeGeoKey !== 32767) {
+            geoCrs = `EPSG:${gk.GeographicTypeGeoKey}`;
+          }
+        }
+      } catch {}
+      if (geoCrs && typeof proj4 !== "undefined" && (geoCrs === "EPSG:4326" || geoCrs === "EPSG:3857" || proj4.defs(geoCrs))) {
+        return geoCrs;
+      }
+      return selectedCrs || "EPSG:4326";
+    }
+
+    function reprojectBboxToWgs84(bbox, crs) {
+      const [xMin, yMin, xMax, yMax] = bbox;
+      let corners = [[xMin, yMax], [xMax, yMax], [xMax, yMin], [xMin, yMin]];
+      if (crs && crs !== "EPSG:4326" && typeof proj4 !== "undefined") {
+        if (!proj4.defs(crs) && crs !== "EPSG:3857") {
+          throw new Error(`Proyeksi ${crs} belum terdaftar. Pilih zona UTM Indonesia atau WGS84 pada dropdown CRS.`);
+        }
+        corners = corners.map((pt) => proj4(crs, "EPSG:4326", pt));
+      }
+      const valid = corners.every(([lng, lat]) => isFinite(lng) && isFinite(lat) && Math.abs(lng) <= 180 && Math.abs(lat) <= 85.06);
+      if (!valid) {
+        throw new Error(`Koordinat GeoTIFF berada di luar rentang WGS84 (${crs}). Pilih proyeksi CRS / Zona UTM yang sesuai pada dropdown Sistem Proyeksi.`);
+      }
+      const lngs = corners.map((c) => c[0]);
+      const lats = corners.map((c) => c[1]);
+      return {
+        corners,
+        bounds: [Math.min(...lngs), Math.min(...lats), Math.max(...lngs), Math.max(...lats)]
+      };
+    }
+
+    function setOrthoOverlay(canvas, bounds, corners, gsd, name) {
+      if (state.orthoOverlay && state.orthoOverlay.objectUrl) {
+        try { URL.revokeObjectURL(state.orthoOverlay.objectUrl); } catch {}
+      }
+      const ov = { canvas, bounds, corners, gsd, name, objectUrl: null };
+      state.orthoOverlay = ov;
+      if (canvas.toBlob) {
+        canvas.toBlob((blob) => {
+          if (blob && state.orthoOverlay === ov) {
+            ov.objectUrl = URL.createObjectURL(blob);
+            addOrthoLayerToMap(ov);
+          } else if (state.orthoOverlay === ov) {
+            addOrthoLayerToMap(ov);
+          }
+        }, "image/png");
+      } else {
+        addOrthoLayerToMap(ov);
+      }
+    }
+
     async function handleOrthoUpload(input) {
       const file = input.files[0];
       if (!file) return;
       const msg = document.getElementById("orthoStatusMsg");
+      const selectedCrs = document.getElementById("crsSelect")?.value || "EPSG:4326";
       msg.textContent = "Memproses citra udara...";
       try {
         if (/\.tiff?$/i.test(file.name) && window.GeoTIFF) {
+          registerIndonesiaProj4();
           const buf = await file.arrayBuffer();
           const tiff = await GeoTIFF.fromArrayBuffer(buf);
           const image = await tiff.getImage();
           const w = image.getWidth(), h = image.getHeight();
           const bbox = image.getBoundingBox();
-          const rasters = await image.readRasters({ interleave: true });
-          const canvas = document.createElement("canvas");
-          canvas.width = Math.min(w, 2048);
-          canvas.height = Math.min(h, 2048);
-          const ctx = canvas.getContext("2d");
-          const out = ctx.createImageData(w, h);
-          const ch = Math.floor(rasters.length / (w * h));
-          for (let i = 0, j = 0; i < out.data.length; i += 4, j += ch) {
-            out.data[i] = rasters[j];
-            out.data[i + 1] = rasters[j + 1] ?? rasters[j];
-            out.data[i + 2] = rasters[j + 2] ?? rasters[j];
-            out.data[i + 3] = 255;
-          }
-          const tmp = document.createElement("canvas");
-          tmp.width = w; tmp.height = h;
-          tmp.getContext("2d").putImageData(out, 0, 0);
-          ctx.drawImage(tmp, 0, 0, canvas.width, canvas.height);
+          const srcCrs = resolveGeoTiffCrs(image, selectedCrs);
+          const { corners, bounds } = reprojectBboxToWgs84(bbox, srcCrs);
 
-          const [west, south, east, north] = bbox;
-          const distM = turf.distance(turf.point([west, south]), turf.point([east, south]), { units: "kilometers" }) * 1000;
-          state.orthoOverlay = { canvas, bounds: [west, south, east, north], gsd: distM / canvas.width, name: file.name };
-          addOrthoLayerToMap(state.orthoOverlay);
-          msg.textContent = `GeoTIFF ${file.name} berhasil dimuat (GSD ~${(state.orthoOverlay.gsd * 100).toFixed(1)} cm/px).`;
+          const maxDim = 2048;
+          const scale = Math.min(1, maxDim / Math.max(w, h));
+          const outW = Math.max(1, Math.round(w * scale));
+          const outH = Math.max(1, Math.round(h * scale));
+          const rasters = await image.readRasters({ width: outW, height: outH, interleave: true, resampleMethod: "bilinear" });
+
+          const canvas = document.createElement("canvas");
+          canvas.width = outW;
+          canvas.height = outH;
+          const ctx = canvas.getContext("2d");
+          const out = ctx.createImageData(outW, outH);
+          const ch = Math.max(1, Math.floor(rasters.length / (outW * outH)));
+
+          let sampleMax = 0;
+          const sampleStep = Math.max(1, Math.floor(rasters.length / 8000));
+          for (let s = 0; s < rasters.length; s += sampleStep) {
+            if (rasters[s] > sampleMax) sampleMax = rasters[s];
+          }
+          const normScale = sampleMax > 255 ? 255 / sampleMax : (sampleMax > 0 && sampleMax <= 1.05 ? 255 : 1);
+
+          for (let i = 0, j = 0; i < out.data.length; i += 4, j += ch) {
+            out.data[i] = Math.min(255, Math.max(0, Math.round(rasters[j] * normScale)));
+            out.data[i + 1] = Math.min(255, Math.max(0, Math.round((rasters[j + 1] ?? rasters[j]) * normScale)));
+            out.data[i + 2] = Math.min(255, Math.max(0, Math.round((rasters[j + 2] ?? rasters[j]) * normScale)));
+            out.data[i + 3] = ch >= 4 ? Math.min(255, Math.max(0, Math.round(rasters[j + 3] * normScale))) : 255;
+          }
+          ctx.putImageData(out, 0, 0);
+
+          const widthM = haversineMeters(corners[0][1], corners[0][0], corners[1][1], corners[1][0]);
+          const gsd = widthM / Math.max(1, outW);
+          setOrthoOverlay(canvas, bounds, corners, gsd, file.name);
+          msg.textContent = `GeoTIFF ${file.name} berhasil dimuat (${srcCrs} → WGS84 · ${outW}×${outH}px · GSD ~${(gsd * 100).toFixed(1)} cm/px).`;
         } else {
           const url = URL.createObjectURL(file);
           const img = new Image();
           img.onload = () => {
+            URL.revokeObjectURL(url);
+            const maxDim = 2048;
+            const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
             const canvas = document.createElement("canvas");
-            canvas.width = img.width; canvas.height = img.height;
-            canvas.getContext("2d").drawImage(img, 0, 0);
+            canvas.width = Math.max(1, Math.round(img.width * scale));
+            canvas.height = Math.max(1, Math.round(img.height * scale));
+            canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+
             const blk = state.blocks.find((b) => b.id === state.activeBlockId);
-            const bounds = blk ? turf.bbox(turf.polygon([[...blk.coords, blk.coords[0]]])) : [101.44, 0.50, 101.45, 0.51];
-            const distM = turf.distance(turf.point([bounds[0], bounds[1]]), turf.point([bounds[2], bounds[1]]), { units: "kilometers" }) * 1000;
-            state.orthoOverlay = { canvas, bounds, gsd: distM / canvas.width, name: file.name };
-            addOrthoLayerToMap(state.orthoOverlay);
-            msg.textContent = `Citra ${file.name} berhasil dipasang pada area blok aktif (GSD ~${(state.orthoOverlay.gsd * 100).toFixed(1)} cm/px).`;
+            let bounds = null;
+            let placementNote = "pada area blok aktif";
+            if (blk) {
+              bounds = turf.bbox(turf.polygon([[...blk.coords, blk.coords[0]]]));
+            } else if (map) {
+              const mb = map.getBounds();
+              const dw = (mb.getEast() - mb.getWest()) * 0.25;
+              const dh = (mb.getNorth() - mb.getSouth()) * 0.25;
+              bounds = [mb.getWest() + dw, mb.getSouth() + dh, mb.getEast() - dw, mb.getNorth() - dh];
+              placementNote = "pada area tampilan peta saat ini (gambar blok dahulu untuk georeferensi lebih tepat)";
+            } else {
+              bounds = [101.44, 0.50, 101.45, 0.51];
+            }
+            const [w, s, e, n] = bounds;
+            const corners = [[w, n], [e, n], [e, s], [w, s]];
+            const distM = haversineMeters(s, w, s, e);
+            const gsd = distM / Math.max(1, canvas.width);
+            setOrthoOverlay(canvas, bounds, corners, gsd, file.name);
+            msg.textContent = `Citra ${file.name} berhasil dipasang ${placementNote} (GSD ~${(gsd * 100).toFixed(1)} cm/px).`;
+          };
+          img.onerror = () => {
+            URL.revokeObjectURL(url);
+            msg.textContent = "Gagal membaca file gambar. Pastikan format .tif/.png/.jpg/.webp valid.";
           };
           img.src = url;
         }
@@ -2829,13 +3331,14 @@
     function addOrthoLayerToMap(ov) {
       if (!map || !mapLoaded) return;
       const [w, s, e, n] = ov.bounds;
-      const url = ov.canvas.toDataURL("image/png");
+      const corners = ov.corners || [[w, n], [e, n], [e, s], [w, s]];
+      const url = ov.objectUrl || ov.canvas.toDataURL("image/png");
       if (map.getLayer("ortho-layer")) map.removeLayer("ortho-layer");
       if (map.getSource("ortho-src")) map.removeSource("ortho-src");
       map.addSource("ortho-src", {
         type: "image",
         url,
-        coordinates: [[w, n], [e, n], [e, s], [w, s]]
+        coordinates: corners
       });
       map.addLayer({ id: "ortho-layer", type: "raster", source: "ortho-src", paint: { "raster-opacity": 0.92 } }, "blocks-fill");
       map.fitBounds([[w, s], [e, n]], { padding: 40, duration: 800 });
@@ -2843,14 +3346,23 @@
 
     async function loadOnnxModelFile(input) {
       const file = input.files[0];
-      if (!file || !window.ort) return;
+      if (!file) return;
       const st = document.getElementById("aiEngineStatus");
+      if (!window.ort) {
+        st.textContent = "ONNX Runtime Web belum dimuat (periksa koneksi internet).";
+        return;
+      }
       st.textContent = "Memuat bobot ONNX...";
       try {
         const buf = await file.arrayBuffer();
         state.onnxSession = await ort.InferenceSession.create(buf);
-        st.textContent = `Model ONNX ${file.name} berhasil dimuat (${state.onnxSession.inputNames.join(", ")}).`;
+        const sel = document.getElementById("aiEngineSelect");
+        if (sel) sel.value = "onnx";
+        const inName = state.onnxSession.inputNames[0] || "input";
+        const outName = state.onnxSession.outputNames[0] || "output";
+        st.textContent = `Model ONNX ${file.name} aktif (input: ${inName} → output: ${outName}).`;
       } catch (e) {
+        state.onnxSession = null;
         st.textContent = "Gagal memuat model ONNX: " + e.message;
       }
     }
@@ -2894,35 +3406,66 @@
       const box = document.getElementById("gtResultBox");
       try {
         const text = await file.text();
-        let gtPts = [];
-        if (file.name.endsWith(".csv")) {
-          text.trim().split(/\r?\n/).slice(1).forEach((row) => {
-            const cols = row.split(",");
-            const lat = parseFloat(cols[0]), lng = parseFloat(cols[1]);
-            if (!isNaN(lat) && !isNaN(lng)) gtPts.push(turf.point([lng, lat]));
-          });
+        let gtCoords = [];
+        if (/\.csv$/i.test(file.name)) {
+          const lines = text.replace(/^\uFEFF/, "").trim().split(/\r?\n/).filter((l) => l.trim().length > 0);
+          if (lines.length) {
+            const firstCols = lines[0].split(",").map((c) => c.trim().replace(/^"|"$/g, "").toLowerCase());
+            let latIdx = firstCols.findIndex((h) => h === "lat" || h === "latitude");
+            let lngIdx = firstCols.findIndex((h) => h === "lng" || h === "lon" || h === "long" || h === "longitude");
+            let startRow = 1;
+            if (latIdx < 0 || lngIdx < 0) {
+              latIdx = 0;
+              lngIdx = 1;
+              startRow = isNaN(parseFloat(firstCols[0])) ? 1 : 0;
+            }
+            for (let r = startRow; r < lines.length; r++) {
+              const cols = lines[r].split(",").map((c) => c.trim().replace(/^"|"$/g, ""));
+              const lat = parseFloat(cols[latIdx]);
+              const lng = parseFloat(cols[lngIdx]);
+              if (isFinite(lat) && isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180) {
+                gtCoords.push({ lat, lng });
+              }
+            }
+          }
         } else {
           const gj = JSON.parse(text);
-          gtPts = (gj.features || []).filter((f) => f.geometry?.type === "Point");
+          const feats = gj.type === "FeatureCollection" ? (gj.features || []) : (gj.type === "Feature" ? [gj] : []);
+          feats.forEach((f) => {
+            if (f.geometry?.type === "Point" && Array.isArray(f.geometry.coordinates)) {
+              const [lng, lat] = f.geometry.coordinates;
+              if (isFinite(lat) && isFinite(lng)) gtCoords.push({ lat, lng });
+            } else if (f.geometry?.type === "MultiPoint" && Array.isArray(f.geometry.coordinates)) {
+              f.geometry.coordinates.forEach(([lng, lat]) => {
+                if (isFinite(lat) && isFinite(lng)) gtCoords.push({ lat, lng });
+              });
+            }
+          });
         }
-        const preds = state.trees.map((t) => turf.point([t.lng, t.lat]));
+
+        if (!gtCoords.length) {
+          box.textContent = "Tidak ditemukan koordinat titik referensi valid di file tersebut. Pastikan ada kolom lat/lng atau GeoJSON Point.";
+          return;
+        }
+
         const matchedGt = new Set();
         let tp = 0;
-        preds.forEach((p) => {
-          let bestIdx = -1, bestDist = 0.004; // 4m match radius
-          gtPts.forEach((g, idx) => {
-            if (matchedGt.has(idx)) return;
-            const d = turf.distance(p, g, { units: "kilometers" });
+        for (let i = 0; i < state.trees.length; i++) {
+          const p = state.trees[i];
+          let bestIdx = -1, bestDist = 4.0;
+          for (let idx = 0; idx < gtCoords.length; idx++) {
+            if (matchedGt.has(idx)) continue;
+            const d = haversineMeters(p.lat, p.lng, gtCoords[idx].lat, gtCoords[idx].lng);
             if (d < bestDist) { bestDist = d; bestIdx = idx; }
-          });
+          }
           if (bestIdx >= 0) { tp++; matchedGt.add(bestIdx); }
-        });
-        const fp = preds.length - tp;
-        const fn = gtPts.length - tp;
-        const prec = preds.length ? tp / preds.length : 0;
-        const rec = gtPts.length ? tp / gtPts.length : 0;
+        }
+        const fp = state.trees.length - tp;
+        const fn = gtCoords.length - tp;
+        const prec = state.trees.length ? tp / state.trees.length : 0;
+        const rec = gtCoords.length ? tp / gtCoords.length : 0;
         const f1 = prec + rec > 0 ? (2 * prec * rec) / (prec + rec) : 0;
-        box.innerHTML = `<strong>Hasil Evaluasi (Radius Cocok 4 m):</strong><br/>TP: ${tp} · FP: ${fp} · FN: ${fn}<br/>Precision: <strong>${(prec * 100).toFixed(1)}%</strong> · Recall: <strong>${(rec * 100).toFixed(1)}%</strong> · F1-Score: <strong>${(f1 * 100).toFixed(1)}%</strong>`;
+        box.innerHTML = `<strong>Hasil Evaluasi (${gtCoords.length} titik referensi · Radius Cocok 4 m):</strong><br/>TP: ${tp} · FP: ${fp} · FN: ${fn}<br/>Precision: <strong>${(prec * 100).toFixed(1)}%</strong> · Recall: <strong>${(rec * 100).toFixed(1)}%</strong> · F1-Score: <strong>${(f1 * 100).toFixed(1)}%</strong>`;
       } catch (e) {
         box.textContent = "Gagal membaca file referensi: " + e.message;
       }
@@ -2989,7 +3532,7 @@
       }
 
       if (state.tab === "inventory") renderInventoryTable();
-      recalculateCashflow();
+      recalculateCashflow({ skipSave: true });
     }
 
     function renderInventoryTable() {
@@ -3024,8 +3567,14 @@
 
     function deleteConfirmedTree(idx) {
       state.trees.splice(idx, 1);
+      markTreesDirty();
       saveWorkspace();
       refreshAllUI();
+    }
+
+    function csvEscape(val) {
+      const s = String(val ?? "");
+      return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
     }
 
     function downloadTextFile(filename, content, mime) {
@@ -3051,29 +3600,57 @@
     function exportCsv() {
       const blockMap = Object.fromEntries(state.blocks.map((b) => [b.id, b.name]));
       const rows = ["id,blok,latitude,longitude,sumber,keyakinan,status"];
-      state.trees.forEach((t) => rows.push(`${t.id},${blockMap[t.blockId] || ""},${t.lat.toFixed(6)},${t.lng.toFixed(6)},${t.source},${t.confidence},${t.status}`));
-      downloadTextFile("digipalm-inventarisasi-sawit.csv", rows.join("\n"), "text/csv;charset=utf-8");
+      state.trees.forEach((t) => {
+        rows.push([
+          csvEscape(t.id),
+          csvEscape(blockMap[t.blockId] || ""),
+          t.lat.toFixed(6),
+          t.lng.toFixed(6),
+          csvEscape(t.source),
+          t.confidence,
+          csvEscape(t.status)
+        ].join(","));
+      });
+      downloadTextFile("digipalm-inventarisasi-sawit.csv", "\uFEFF" + rows.join("\n"), "text/csv;charset=utf-8");
     }
 
     function exportYoloDataset() {
       if (!state.blocks.length || !state.trees.length) {
-        alert("Minimal 1 blok dan 1 pohon diperlukan untuk ekspor koordinat label YOLO.");
+        showAiMessage("Minimal 1 blok dan 1 pohon diperlukan untuk ekspor koordinat label YOLO.", "warn");
         return;
       }
       const blk = state.blocks.find((b) => b.id === state.activeBlockId) || state.blocks[0];
       const [w, s, e, n] = turf.bbox(turf.polygon([[...blk.coords, blk.coords[0]]]));
-      const lines = state.trees.filter((t) => t.blockId === blk.id).map((t) => {
-        const cx = ((t.lng - w) / Math.max(1e-7, e - w)).toFixed(6);
-        const cy = ((n - t.lat) / Math.max(1e-7, n - s)).toFixed(6);
-        return `0 ${cx} ${cy} 0.040000 0.040000`;
+      const midLat = (s + n) / 2;
+      const midLng = (w + e) / 2;
+      const bboxWidthM = Math.max(10, haversineMeters(midLat, w, midLat, e));
+      const bboxHeightM = Math.max(10, haversineMeters(s, midLng, n, midLng));
+      const crownDiamM = 8.0;
+      const bw = Math.min(0.5, Math.max(0.005, crownDiamM / bboxWidthM)).toFixed(6);
+      const bh = Math.min(0.5, Math.max(0.005, crownDiamM / bboxHeightM)).toFixed(6);
+
+      const blkTrees = state.trees.filter((t) => t.blockId === blk.id);
+      if (!blkTrees.length) {
+        showAiMessage(`Belum ada pohon terverifikasi pada ${blk.name} untuk diekspor ke format YOLO.`, "warn");
+        return;
+      }
+      const lines = blkTrees.map((t) => {
+        const cx = Math.min(1, Math.max(0, (t.lng - w) / Math.max(1e-7, e - w))).toFixed(6);
+        const cy = Math.min(1, Math.max(0, (n - t.lat) / Math.max(1e-7, n - s))).toFixed(6);
+        return `0 ${cx} ${cy} ${bw} ${bh}`;
       });
       downloadTextFile(`digipalm-yolo-${blk.name.toLowerCase().replace(/\s+/g, "-")}.txt`, lines.join("\n"), "text/plain");
     }
 
     function exportFullPdfReport() {
+      if (!window.jspdf || !window.jspdf.jsPDF) {
+        showAiMessage("Library PDF (jsPDF) belum siap. Periksa koneksi internet Anda lalu coba lagi.", "err");
+        return;
+      }
+      recalculateCashflow({ skipSave: true });
       const { jsPDF } = window.jspdf;
       const doc = new jsPDF();
-      const m = computeAgronomicMetrics();
+      const m = computeAgronomicMetrics(true);
       const cf = state.cashflow;
 
       doc.setFillColor(26, 47, 36);
@@ -3099,8 +3676,26 @@
         headStyles: { fillColor: [26, 47, 36] }
       });
 
+      if (state.blocks.length > 0) {
+        const yb = doc.lastAutoTable.finalY + 8;
+        doc.setFontSize(11);
+        doc.text("Rincian Per Blok", 14, yb);
+        doc.autoTable({
+          startY: yb + 3,
+          head: [["Blok", "Luas (Ha)", "Keliling (m)", "Jumlah Pohon", "Kepadatan"]],
+          body: state.blocks.map((b) => {
+            const cnt = state.trees.filter((t) => t.blockId === b.id).length;
+            const dens = b.areaHa > 0 ? Math.round(cnt / b.areaHa) : 0;
+            return [b.name, b.areaHa.toFixed(2), Math.round(b.perimeterM || 0).toLocaleString("id-ID"), cnt.toLocaleString("id-ID"), `${dens} pokok/Ha`];
+          }),
+          headStyles: { fillColor: [47, 74, 59] },
+          styles: { fontSize: 8.5 }
+        });
+      }
+
       const y2 = doc.lastAutoTable.finalY + 10;
-      doc.text("2. Ringkasan Neraca Kas Bulanan", 14, y2);
+      doc.setFontSize(12);
+      doc.text("2. Ringkasan Neraca Kas & Proyeksi", 14, y2);
       doc.autoTable({
         startY: y2 + 4,
         head: [["Komponen Ekonomi", "Nilai"]],
@@ -3109,19 +3704,30 @@
           ["Pendapatan Kotor / Bulan", document.getElementById("cfGrossRev").textContent],
           ["Total Biaya Perawatan / Bulan", document.getElementById("cfTotalCost").textContent],
           ["Laba Bersih / Bulan", document.getElementById("cfNetProfit").textContent],
-          ["R/C Ratio & BEP Harga", `${document.getElementById("cfRcRatio").textContent} · HPP ${document.getElementById("cfBepPrice").textContent}`]
+          ["Proyeksi Laba Tahunan (" + (state.seasonMode === "seasonal" ? "Musiman" : "Stabil") + ")", document.getElementById("cfAnnualProfit").textContent],
+          ["R/C Ratio & BEP Harga", `${document.getElementById("cfRcRatio").textContent} · HPP ${document.getElementById("cfBepPrice").textContent}`],
+          ["Dana Siap Ekspansi (85%) / Cadangan Darurat", `${document.getElementById("cfExpandFund").textContent} / ${document.getElementById("cfEmergencyTarget").textContent}`]
         ],
         headStyles: { fillColor: [142, 113, 63] }
       });
 
       if (state.trees.length) {
+        const maxPdfRows = 1500;
+        const shown = state.trees.slice(0, maxPdfRows);
         const y3 = doc.lastAutoTable.finalY + 10;
-        doc.text("3. Daftar Koordinat Pohon Sawit (WGS84)", 14, y3);
+        doc.setFontSize(12);
+        doc.text(
+          state.trees.length > maxPdfRows
+            ? `3. Daftar Koordinat Pohon Sawit (Menampilkan ${maxPdfRows.toLocaleString("id-ID")} dari ${state.trees.length.toLocaleString("id-ID")} — gunakan CSV/GeoJSON untuk penuh)`
+            : `3. Daftar Koordinat Pohon Sawit (${state.trees.length.toLocaleString("id-ID")} Pokok · WGS84)`,
+          14,
+          y3
+        );
         const blockMap = Object.fromEntries(state.blocks.map((b) => [b.id, b.name]));
         doc.autoTable({
           startY: y3 + 4,
           head: [["ID", "Blok", "Latitude", "Longitude", "Sumber", "Keyakinan"]],
-          body: state.trees.slice(0, 120).map((t) => [t.id, blockMap[t.blockId] || "—", t.lat.toFixed(6), t.lng.toFixed(6), t.source, `${t.confidence}%`]),
+          body: shown.map((t) => [t.id, blockMap[t.blockId] || "—", t.lat.toFixed(6), t.lng.toFixed(6), t.source, `${t.confidence}%`]),
           headStyles: { fillColor: [47, 74, 59] },
           styles: { fontSize: 8 }
         });
@@ -3130,50 +3736,156 @@
     }
 
     /* =========================================================
-       12. PERSISTENCE (LOCALSTORAGE) & INIT
+       12. PERSISTENCE (INDEXEDDB + LOCALSTORAGE) & INIT
     ========================================================= */
+    function openWorkspaceDb() {
+      return new Promise((resolve, reject) => {
+        if (!window.indexedDB) { reject(new Error("IndexedDB tidak tersedia")); return; }
+        const req = indexedDB.open("digipalm_db_v1", 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains("workspace")) db.createObjectStore("workspace");
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    async function idbPutWorkspace(payload) {
+      const db = await openWorkspaceDb();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction("workspace", "readwrite");
+        tx.objectStore("workspace").put(payload, DIGIPALM_CONFIG_BACKUP.storageKey);
+        tx.oncomplete = () => { db.close(); resolve(); };
+        tx.onerror = () => { db.close(); reject(tx.error); };
+      });
+    }
+
+    async function idbGetWorkspace() {
+      const db = await openWorkspaceDb();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction("workspace", "readonly");
+        const req = tx.objectStore("workspace").get(DIGIPALM_CONFIG_BACKUP.storageKey);
+        req.onsuccess = () => { db.close(); resolve(req.result || null); };
+        req.onerror = () => { db.close(); reject(req.error); };
+      });
+    }
+
+    async function idbClearWorkspace() {
+      const db = await openWorkspaceDb();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction("workspace", "readwrite");
+        tx.objectStore("workspace").delete(DIGIPALM_CONFIG_BACKUP.storageKey);
+        tx.oncomplete = () => { db.close(); resolve(); };
+        tx.onerror = () => { db.close(); reject(tx.error); };
+      });
+    }
+
+    function scheduleSaveWorkspace() {
+      if (saveDebounceTimer) clearTimeout(saveDebounceTimer);
+      saveDebounceTimer = setTimeout(() => {
+        saveDebounceTimer = null;
+        saveWorkspace();
+      }, 280);
+    }
+
     function saveWorkspace() {
+      const payload = {
+        savedAt: Date.now(),
+        blocks: state.blocks,
+        activeBlockId: state.activeBlockId,
+        trees: state.trees,
+        cashflow: state.cashflow,
+        seasonMode: state.seasonMode
+      };
+      let localSaved = false;
       try {
-        localStorage.setItem(DIGIPALM_CONFIG_BACKUP.storageKey, JSON.stringify({
-          blocks: state.blocks,
-          activeBlockId: state.activeBlockId,
-          trees: state.trees,
-          cashflow: state.cashflow,
-          seasonMode: state.seasonMode
-        }));
-      } catch {}
+        const serialized = JSON.stringify(payload);
+        if (serialized.length < 1500000) {
+          localStorage.setItem(DIGIPALM_CONFIG_BACKUP.storageKey, serialized);
+          localSaved = true;
+        } else {
+          localStorage.removeItem(DIGIPALM_CONFIG_BACKUP.storageKey);
+        }
+      } catch {
+        try { localStorage.removeItem(DIGIPALM_CONFIG_BACKUP.storageKey); } catch {}
+      }
+      idbPutWorkspace(payload).catch(() => {
+        if (!localSaved) {
+          showAiMessage("Peringatan: Ruang penyimpanan browser penuh. Sebaiknya unduh cadangan GeoJSON/CSV agar data tidak hilang.", "warn");
+        }
+      });
+    }
+
+    function applyLoadedWorkspace(data) {
+      if (!data || typeof data !== "object") return;
+      if (Array.isArray(data.blocks)) state.blocks = data.blocks;
+      if (data.activeBlockId) state.activeBlockId = data.activeBlockId;
+      if (Array.isArray(data.trees)) state.trees = data.trees;
+      if (data.cashflow) {
+        state.cashflow = { ...DEFAULT_CASHFLOW, ...data.cashflow };
+        document.getElementById("simAreaInput").value = state.cashflow.simArea;
+        document.getElementById("inTbsPrice").value = state.cashflow.tbsPrice;
+        document.getElementById("inYieldHa").value = state.cashflow.yieldHa;
+        document.getElementById("inTotalTon").value = Number(state.cashflow.totalTon || 0).toFixed(2);
+        document.getElementById("inCostFert").value = state.cashflow.costFert;
+        document.getElementById("inCostWeed").value = state.cashflow.costWeed;
+        document.getElementById("inCostHarvest").value = state.cashflow.costHarvest;
+        document.getElementById("inCostTransport").value = state.cashflow.costTransport;
+        document.getElementById("inCostOverhead").value = state.cashflow.costOverhead;
+      }
+      if (data.seasonMode) state.seasonMode = data.seasonMode === "seasonal" ? "seasonal" : "stable";
+      syncSeasonButtons();
+      markTreesDirty();
     }
 
     function loadWorkspace() {
+      let localData = null;
       try {
         const raw = localStorage.getItem(DIGIPALM_CONFIG_BACKUP.storageKey);
-        if (!raw) return;
-        const data = JSON.parse(raw);
-        if (Array.isArray(data.blocks)) state.blocks = data.blocks;
-        if (data.activeBlockId) state.activeBlockId = data.activeBlockId;
-        if (Array.isArray(data.trees)) state.trees = data.trees;
-        if (data.cashflow) {
-          state.cashflow = { ...state.cashflow, ...data.cashflow };
-          document.getElementById("simAreaInput").value = state.cashflow.simArea;
-          document.getElementById("inTbsPrice").value = state.cashflow.tbsPrice;
-          document.getElementById("inYieldHa").value = state.cashflow.yieldHa;
-          document.getElementById("inCostFert").value = state.cashflow.costFert;
-          document.getElementById("inCostWeed").value = state.cashflow.costWeed;
-          document.getElementById("inCostHarvest").value = state.cashflow.costHarvest;
-          document.getElementById("inCostTransport").value = state.cashflow.costTransport;
-          document.getElementById("inCostOverhead").value = state.cashflow.costOverhead;
+        if (raw) {
+          localData = JSON.parse(raw);
+          applyLoadedWorkspace(localData);
         }
-        if (data.seasonMode) state.seasonMode = data.seasonMode;
       } catch {}
+
+      idbGetWorkspace().then((idbData) => {
+        if (idbData && (!localData || (idbData.savedAt || 0) > (localData.savedAt || 0))) {
+          applyLoadedWorkspace(idbData);
+          refreshAllUI();
+        }
+      }).catch(() => {});
     }
 
     function confirmResetWorkspace() {
-      localStorage.removeItem(DIGIPALM_CONFIG_BACKUP.storageKey);
+      if (saveDebounceTimer) { clearTimeout(saveDebounceTimer); saveDebounceTimer = null; }
+      try { localStorage.removeItem(DIGIPALM_CONFIG_BACKUP.storageKey); } catch {}
+      idbClearWorkspace().catch(() => {});
+
       state.blocks = [];
       state.activeBlockId = null;
       state.trees = [];
       state.stagingTrees = [];
+      state.inspectIndex = -1;
+      state.seasonMode = "stable";
+      state.cashflow = { ...DEFAULT_CASHFLOW };
+
+      document.getElementById("simAreaInput").value = DEFAULT_CASHFLOW.simArea;
+      document.getElementById("inTbsPrice").value = DEFAULT_CASHFLOW.tbsPrice;
+      document.getElementById("inYieldHa").value = DEFAULT_CASHFLOW.yieldHa;
+      document.getElementById("inTotalTon").value = DEFAULT_CASHFLOW.totalTon.toFixed(2);
+      document.getElementById("inCostFert").value = DEFAULT_CASHFLOW.costFert;
+      document.getElementById("inCostWeed").value = DEFAULT_CASHFLOW.costWeed;
+      document.getElementById("inCostHarvest").value = DEFAULT_CASHFLOW.costHarvest;
+      document.getElementById("inCostTransport").value = DEFAULT_CASHFLOW.costTransport;
+      document.getElementById("inCostOverhead").value = DEFAULT_CASHFLOW.costOverhead;
+      syncSeasonButtons();
+
+      if (state.orthoOverlay && state.orthoOverlay.objectUrl) {
+        try { URL.revokeObjectURL(state.orthoOverlay.objectUrl); } catch {}
+      }
       state.orthoOverlay = null;
+      markTreesDirty();
       renderStagingMarkers();
       if (map && mapLoaded) {
         if (map.getLayer("ortho-layer")) map.removeLayer("ortho-layer");
@@ -3182,6 +3894,7 @@
       document.getElementById("aiStagingBox").classList.add("hidden");
       document.getElementById("aiProgressBox").classList.add("hidden");
       document.getElementById("aiMessageBox").classList.add("hidden");
+      document.getElementById("stagingInspectBox").classList.add("hidden");
       closeResetModal();
       refreshAllUI();
     }
@@ -3194,3 +3907,4 @@
   </script>
 </body>
 </html>
+ index.html 3.html…]()
