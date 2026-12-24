@@ -3616,7 +3616,7 @@
               }
             }
             const outMean = outSum / 8;
-            if (maxOut >= bestCore * 1.03 || maxFlatWedge >= 3 || (maxOut >= bestCore * 0.932 && (outMean >= bestCore * 0.805 || highOutCnt >= 4 || bestCore < halfBox.mean * 1.018 || lowFloor >= bestCore * 0.68))) continue;
+            if (maxOut >= bestCore * 0.998 || maxFlatWedge >= 3 || (maxOut >= bestCore * 0.932 && (outMean >= bestCore * 0.805 || highOutCnt >= 4 || bestCore < halfBox.mean * 1.018 || lowFloor >= bestCore * 0.68))) continue;
             if (maxOut >= bestCore * 0.89 && maxOut - lowFloor > dynRange * 0.42) {
               for (let k = 0; k < 16; k++) {
                 if ((outRing[k & 7] - lowFloor) / dynRange >= 0.72) { curRun++; if (curRun > maxWallRun) maxWallRun = curRun; } else { curRun = 0; }
