@@ -628,7 +628,7 @@ input[type=file]::file-selector-button{border:0;background:var(--hijau-muda);col
                 <input id="restEndpointInput" type="url" placeholder="https://api.domain.com/detect" class="w-full px-2.5 py-1.5 rounded-lg bg-[#EEF3EB] border border-[#12261B]/15" />
               </div>
             </div>
-            <div id="aiEngineStatus" class="text-[11px] text-[#475A4D]">Mesin aktif: pengenal sawit DigiPalm, ditambah koreksi yang Anda tunjuk di peta.</div>
+            <div id="aiEngineStatus" class="text-[11px] text-[#475A4D]">Mesin aktif: pembaca pola tanam DigiPalm, ditambah koreksi yang Anda tunjuk di peta.</div>
           </div>
         </div>
 
@@ -699,7 +699,7 @@ input[type=file]::file-selector-button{border:0;background:var(--hijau-muda);col
       mapEngine: "MapLibre GL JS v5.1.0 (3D Globe)",
       regulatoryStandard: { densityPerHa: 143, triangleSpacingM: 9.0 },
       aiPipeline: {
-        defaultEngine: "Pengenal sawit DigiPalm (jaringan saraf 0,45 m/piksel) + koreksi pengguna",
+        defaultEngine: "Pembaca pola tanam sawit (kisi 7-10 m) + koreksi pengguna",
         optionalEngines: ["ONNX Runtime Web (.onnx)", "REST Inference API"],
         pointInPolygon: "Turf.js booleanPointInPolygon (strict)",
         stagingRequired: true
@@ -3570,9 +3570,110 @@ input[type=file]::file-selector-button{border:0;background:var(--hijau-muda);col
       }
       return hasil;
     }
+    /* Pembaca pola tanam: di citra satelit tajuk sawit dewasa saling menutup, tetapi baris tanamnya tetap berulang tiap 7 sampai 10 meter.
+       Tiap jendela 86 m dicocokkan dengan kisi tanam (dua atau tiga arah baris); hutan, semak, dan sawah tidak punya kisi itu.
+       Hasil: satu titik per pohon di pusat kisi, digeser ke tajuk terdekat, celah kosong dilewati. */
+    function bacaPolaTanam(d, w0, h0, gsd, dalam, ubahUkuran, kabar) {
+      const g = 0.6, W = Math.max(32, Math.round(w0 * gsd / g)), H = Math.max(32, Math.round(h0 * gsd / g)), n2 = W * H, rgb = ubahUkuran(d, w0, h0, W, H);
+      const w = 144, step = 48, p = w / 2, n = 256, L2 = 8;
+      const Y = new Float32Array(n2); for (let i = 0; i < n2; i++) Y[i] = rgb[i] * 0.3 + rgb[i + n2] * 0.6 + rgb[i + 2 * n2] * 0.1;
+      const pantul = (v, m) => { while (v < 0 || v >= m) v = v < 0 ? -v - 1 : 2 * m - 1 - v; return v; };
+      const kabur = (a, A, B, s) => {
+        const r = Math.ceil(s * 3.5), k = new Float32Array(2 * r + 1); let t = 0; for (let i = -r; i <= r; i++) t += k[i + r] = Math.exp(-i * i / (2 * s * s)); for (let i = 0; i < k.length; i++) k[i] /= t;
+        const x1 = new Float32Array(A * B), o = new Float32Array(A * B);
+        for (let y = 0; y < B; y++) for (let x = 0; x < A; x++) { let v = 0; if (x >= r && x < A - r) { const q = y * A + x - r; for (let i = 0; i <= 2 * r; i++) v += a[q + i] * k[i]; } else for (let i = -r; i <= r; i++) v += a[y * A + pantul(x + i, A)] * k[i + r]; x1[y * A + x] = v; }
+        for (let y = 0; y < B; y++) for (let i = -r; i <= r; i++) { const q = pantul(y + i, B) * A, c = k[i + r], z = y * A; for (let x = 0; x < A; x++) o[z + x] += x1[q + x] * c; }
+        return o;
+      };
+      const b9 = kabur(Y, W, H, 9), L = new Float32Array(n2); for (let i = 0; i < n2; i++) { const v = Y[i] - b9[i]; L[i] = v * v; }
+      const va = kabur(L, W, H, 14.4); for (let i = 0; i < n2; i++) L[i] = (Y[i] - b9[i]) / Math.sqrt(va[i] + 4);
+      const y16 = kabur(Y, W, H, 1.6), y6 = kabur(Y, W, H, 6), bp = new Float32Array(n2); for (let i = 0; i < n2; i++) bp[i] = y16[i] - y6[i];
+      // FFT 2D 256 x 256
+      const cs = new Float32Array(n / 2), sn = new Float32Array(n / 2), rv = new Uint16Array(n); for (let i = 0; i < n / 2; i++) { cs[i] = Math.cos(2 * Math.PI * i / n); sn[i] = -Math.sin(2 * Math.PI * i / n); } for (let i = 0; i < n; i++) { let r = 0; for (let b = 0; b < L2; b++) if (i >> b & 1) r |= 1 << (L2 - 1 - b); rv[i] = r; }
+      const re = new Float32Array(n * n), im = new Float32Array(n * n), tr = new Float32Array(n), ti = new Float32Array(n);
+      const fft1 = (arah) => { for (let s = 1; s < n; s <<= 1) { const lo = n / (2 * s); for (let k = 0; k < s; k++) { const c = cs[k * lo], q = arah * sn[k * lo]; for (let i = k; i < n; i += 2 * s) { const j = i + s, a = tr[j] * c - ti[j] * q, b = tr[j] * q + ti[j] * c; tr[j] = tr[i] - a; ti[j] = ti[i] - b; tr[i] += a; ti[i] += b; } } } };
+      const baris = (y, arah) => { const o = y * n; for (let i = 0; i < n; i++) { tr[rv[i]] = re[o + i]; ti[rv[i]] = im[o + i]; } fft1(arah); re.set(tr, o); im.set(ti, o); };
+      const kolom = (x, arah) => { for (let i = 0; i < n; i++) { tr[rv[i]] = re[i * n + x]; ti[rv[i]] = im[i * n + x]; } fft1(arah); for (let i = 0; i < n; i++) { re[i * n + x] = tr[i]; im[i * n + x] = ti[i]; } };
+      const han = new Float32Array(w); for (let i = 0; i < w; i++) han[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / (w - 1));
+      // calon kisi: baris berjarak 6,2-9,5 m, sudut 52-90 derajat, 105-215 pohon per hektare
+      const df = 1 / (n * g), bin = (kx, ky) => ((Math.round(ky / df) + n) % n) * n + (Math.round(kx / df) + n) % n, M = [], K = [], kd = [];
+      for (let q = 6.2; q < 9.6; q += 0.3) M.push(1 / q);
+      for (const m of M) for (let t = 0; t < 180; t += 4) for (const m2 of M) for (const dt of [52, 56, 60, 64, 68, 76, 84, 90]) {
+        if (m2 / m <= 0.8 || m2 / m >= 1.25) continue;
+        const a = t * Math.PI / 180, b = (t + dt) * Math.PI / 180, x1 = m * Math.cos(a), z1 = m * Math.sin(a), x2 = m2 * Math.cos(b), z2 = m2 * Math.sin(b), den = Math.abs(x1 * z2 - z1 * x2) * 1e4;
+        if (den > 105 && den < 215) { K.push(x1, z1, x2, z2, dt < 72 ? 1 : 0); kd.push(bin(x1, z1), bin(x2, z2), bin(x2 - x1, z2 - z1)); }
+      }
+      const KB = Int32Array.from(kd), nk = kd.length / 3, rad = new Uint16Array(n * n), fr = (i) => (i < n / 2 ? i : i - n); let rm = 0; for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) rm = Math.max(rm, rad[y * n + x] = Math.round(Math.hypot(fr(x), fr(y))));
+      const cnt = new Float32Array(rm + 1); for (const r of rad) cnt[r]++;
+      const nx = Math.floor(W / step) + 1, ny = Math.floor(H / step) + 1, S = new Float32Array(nx * ny), T = new Float32Array(nx * ny).fill(9), pilih = new Int32Array(nx * ny).fill(-1), miring = new Float32Array(nx * ny), isi = new Array(nx * ny), Z = new Float32Array(n * n);
+      const cakup = new Uint8Array(nx * ny);
+      for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) { if (!dalam) { cakup[j * nx + i] = 1; continue; } let ada = 0; for (let y = -48; y <= 48 && !ada; y += 12) for (let x = -48; x <= 48; x += 12) { const X = i * step + x, V = j * step + y; if (X >= 0 && V >= 0 && X < W && V < H && dalam((X + 0.5) / W * w0, (V + 0.5) / H * h0)) { ada = 1; break; } } cakup[j * nx + i] = ada; }
+      const sig2 = 2 * (1.1 / (w * g) / df) ** 2;
+      for (let j = 0; j < ny; j++) {
+        for (let i = 0; i < nx; i++) {
+          const c = j * nx + i; if (!cakup[c]) continue;
+          const X0 = i * step - p, Y0 = j * step - p; let mu = 0, sY = 0, sb = 0, sq = 0; re.fill(0); im.fill(0);
+          for (let y = 0; y < w; y++) { const yy = pantul(Y0 + y, H) * W; for (let x = 0; x < w; x++) { const q = yy + pantul(X0 + x, W), v = L[q]; re[y * n + x] = v; mu += v; sY += Y[q]; sb += bp[q]; sq += bp[q] * bp[q]; } }
+          const N = w * w; mu /= N; const kontras = Math.sqrt(Math.max(0, sq / N - (sb / N) ** 2)) / (sY / N + 1) * 100;
+          for (let y = 0; y < w; y++) for (let x = 0; x < w; x++) re[y * n + x] = (re[y * n + x] - mu) * han[y] * han[x];
+          for (let y = 0; y < w; y++) baris(y, 1); for (let x = 0; x < n; x++) kolom(x, 1);
+          const m1 = new Float32Array(rm + 9), m2 = new Float32Array(rm + 1); for (let q = 0; q < n * n; q++) m1[rad[q] + 4] += Z[q] = re[q] * re[q] + im[q] * im[q];
+          for (let r = 0; r <= rm; r++) m1[r + 4] /= cnt[r] || 1; for (let r = 0; r < 4; r++) { m1[r] = m1[4]; m1[rm + 5 + r] = m1[rm + 4]; } for (let r = 0; r <= rm; r++) { let v = 0; for (let q = 0; q < 9; q++) v += m1[r + q]; m2[r] = v / 9 + 1e-9; }
+          const ak = (q) => Math.sqrt(Math.min(30, Z[q] / m2[rad[q]])); let best = -1, bi = 0;
+          for (let q = 0; q < nk; q++) { const a = ak(KB[3 * q]), b = ak(KB[3 * q + 1]), v = K[5 * q + 4] ? (a + b + ak(KB[3 * q + 2])) / 3 : (a + b) / 2 * 0.93; if (v > best) { best = v; bi = q; } }
+          S[c] = best; pilih[c] = bi; T[c] = 2.35 + Math.min(0.9, Math.max(0, (9 - kontras) * 0.16)) + Math.min(0.6, Math.max(0, (kontras - 19) * 0.15)) - 0; if (best < 1.95) continue;
+          // simpan hanya getaran kisi, lalu kembalikan ke gambar
+          const x1 = K[5 * bi] / df, z1 = K[5 * bi + 1] / df, x2 = K[5 * bi + 2] / df, z2 = K[5 * bi + 3] / df, ks = [[x1, z1], [x2, z2], [x2 - x1, z2 - z1]]; if (!K[5 * bi + 4]) ks.push([x1 + x2, z1 + z2]);
+          const A = new Float32Array(n * n), dipakai = new Set();
+          for (const [kx, ky] of ks) for (const s of [1, -1]) { const cx = Math.round(s * kx), cy = Math.round(s * ky); for (let y = cy - 7; y <= cy + 7; y++) for (let x = cx - 7; x <= cx + 7; x++) { const q = ((y + n) % n) * n + (x + n) % n; A[q] += Math.exp(-((x - s * kx) ** 2 + (y - s * ky) ** 2) / sig2); dipakai.add((x + n) % n); } }
+          for (let q = 0; q < n * n; q++) { const a = Math.min(1, A[q]); re[q] *= a; im[q] *= a; }
+          for (const x of dipakai) kolom(x, -1); for (let y = 0; y < w; y++) baris(y, -1);
+          const o = new Float32Array(N); let s2 = 0, c2 = 0, c3 = 0, nc = 0; for (let y = 0; y < w; y++) for (let x = 0; x < w; x++) { const v = o[y * w + x] = re[y * n + x]; s2 += v * v; if (y >= 36 && y < 108 && x >= 36 && x < 108) { c2 += v * v; c3 += v * v * v; nc++; } }
+          s2 = Math.sqrt(s2 / N) + 1e-9; for (let q = 0; q < N; q++) o[q] /= s2; isi[c] = o; miring[c] = c3 / nc / ((c2 / nc) ** 1.5 + 1e-9);
+        }
+        if (kabar) kabar((j + 1) / ny);
+      }
+      const halus = (a, s) => { const o = new Float32Array(nx * ny), r = Math.ceil(3 * s); for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) { let v = 0, t = 0; for (let y = -r; y <= r; y++) for (let x = -r; x <= r; x++) { const X = i + x, V = j + y; if (X < 0 || V < 0 || X >= nx || V >= ny || !cakup[V * nx + X]) continue; const k = Math.exp(-(x * x + y * y) / (2 * s * s)); v += k * a[V * nx + X]; t += k; } o[j * nx + i] = t ? v / t : 0; } return o; };
+      const lebih = new Float32Array(nx * ny); for (let c = 0; c < nx * ny; c++) lebih[c] = Math.max(-1, S[c] - T[c]);
+      const hl = halus(lebih, 0.6), sk = halus(miring.map((v, c) => v * Math.max(0, S[c] - 1.95) ** 2), 1.1);
+      let luas = 0, kuat = 0; for (let c = 0; c < nx * ny; c++) if (cakup[c]) { luas++; if (hl[c] > 0) kuat++; }
+      const lentur = kuat > 0.5 * luas ? 0.27 : kuat > 0.28 * luas ? 0.14 : 0;       // sebagian besar blok jelas kebun: terima bagian yang polanya lebih samar
+      const F = new Float32Array(n2), NN = new Float32Array(n2).fill(1e-6);
+      for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) { const c = j * nx + i, o = isi[c]; if (!o) continue; const t = sk[c] >= 0 ? 1 : -1, X0 = i * step - p, Y0 = j * step - p; for (let y = Math.max(0, -Y0); y < w && Y0 + y < H; y++) for (let x = Math.max(0, -X0); x < w && X0 + x < W; x++) { const h = han[y] * han[x], q = (Y0 + y) * W + X0 + x; F[q] += o[y * w + x] * h * t; NN[q] += h * h; } }
+      for (let q = 0; q < n2; q++) F[q] /= NN[q];
+      const antara = (a, x, y) => { const fx = Math.min(nx - 1.001, x / step), fy = Math.min(ny - 1.001, y / step), i = Math.floor(fx), j = Math.floor(fy), u = fx - i, v = fy - j, i1 = Math.min(nx - 1, i + 1), j1 = Math.min(ny - 1, j + 1); return (a[j * nx + i] * (1 - u) + a[j * nx + i1] * u) * (1 - v) + (a[j1 * nx + i] * (1 - u) + a[j1 * nx + i1] * u) * v; };
+      const y33 = kabur(Y, W, H, 3.3), y22 = kabur(Y, W, H, 2.2), cand = [], r = 4;
+      // batas terang antara tajuk dan tanah/rumput di sekitar titik; hanya dipakai kalau keduanya memang terpisah jelas
+      const batas = new Map(), PJ = 60, cariBatas = (i, j) => {
+        const k = i * 4096 + j; if (batas.has(k)) return batas.get(k);
+        const hs = new Float32Array(256); let t = 0, mt = 0; for (let y = Math.max(0, (j - 0.7) * PJ | 0); y < Math.min(H, (j + 1.7) * PJ); y += 2) for (let x = Math.max(0, (i - 0.7) * PJ | 0); x < Math.min(W, (i + 1.7) * PJ); x += 2) { const v = Math.max(0, Math.min(255, y22[y * W + x] | 0)); hs[v]++; t++; mt += v; }
+        let a = 0, ma = 0, bv = 0, bt = 0, vt = 0; const mu = mt / t; for (let v = 0; v < 256; v++) vt += hs[v] * (v - mu) ** 2;
+        for (let v = 0; v < 255; v++) { a += hs[v]; ma += hs[v] * v; if (!a || a === t) continue; const q = a * (t - a) * (ma / a - (mt - ma) / (t - a)) ** 2 / t; if (q > bv) { bv = q; bt = v; } }
+        let g1 = 0, m1 = 0; for (let v = 0; v <= bt; v++) { g1 += hs[v]; m1 += hs[v] * v; } const p1 = m1 / g1, p2 = (mt - m1) / Math.max(1, t - g1);
+        const o = bv / vt > 0.66 && p2 / (p1 + 4) > 1.38 ? bt + 1 + (p2 - p1) * 0.06 : 1e9; batas.set(k, o); return o;
+      };
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+        const v = F[y * W + x]; if (v <= 0.25) continue; const e = antara(hl, x, y); if (e <= -lentur) continue;
+        let ok = true; for (let b = -r; b <= r && ok; b++) for (let a = -r; a <= r; a++) { const X = x + a, V = y + b; if (X >= 0 && V >= 0 && X < W && V < H) { const u = F[V * W + X]; if (u > v || (u === v && (b < 0 || (b === 0 && a < 0)))) { ok = false; break; } } }
+        if (ok) cand.push({ x, y, e, t: antara(sk, x, y) >= 0 ? 1 : -1, l: y33[y * W + x] });
+      }
+      // titik yang jauh lebih terang daripada tetangganya adalah celah: tanah, rumput, atau jalan
+      const sel = new Map(), J = 48, kunci = (a, b) => a * 4096 + b; cand.forEach((c) => { const k = kunci(Math.floor(c.x / J), Math.floor(c.y / J)); if (!sel.has(k)) sel.set(k, []); sel.get(k).push(c); });
+      const pohon = [], celah = [], med = (a) => { a.sort((x, y) => x - y); return a[a.length >> 1]; };
+      for (const c of cand) {
+        const nb = []; for (let b = -1; b <= 1; b++) for (let a = -1; a <= 1; a++) for (const q of sel.get(kunci(Math.floor(c.x / J) + a, Math.floor(c.y / J) + b)) || []) nb.push(q.l);
+        const m = med(nb), mad = med(nb.map((v) => Math.abs(v - m))) * 1.48;
+        if (nb.length > 15 && c.l > m + Math.max(2.6 * mad, 6)) { celah.push(c); continue; }
+        // geser ke puncak tajuk terdekat, paling jauh 1,5 m
+        let bx = c.x, by = c.y, bv = -1e9; for (let b = -3; b <= 3; b++) for (let a = -3; a <= 3; a++) { const X = c.x + a, V = c.y + b, dd = a * a + b * b; if (dd > 7 || X < 0 || V < 0 || X >= W || V >= H) continue; const v = c.t * bp[V * W + X] - dd * 0.25; if (v > bv) { bv = v; bx = X; by = V; } }
+        if (y22[by * W + bx] > cariBatas(Math.floor(bx / PJ), Math.floor(by / PJ))) { celah.push(c); continue; }
+        pohon.push({ x: (bx + 0.5) * w0 / W - 0.5, y: (by + 0.5) * h0 / H - 0.5, conf: Math.round(Math.max(50, Math.min(97, 62 + 22 * c.e))), rank: 1 + c.e });
+      }
+      return { pohon, celah: celah.length, kebun: luas ? kuat / luas : 0, S, hl, nx, ny };
+    }
     /* Contoh yang ditunjuk pengguna, disimpan per blok */
     const MIN_CONTOH = 6;
-    const BELUM_KENAL = 'Tidak ada pohon sawit yang dikenali di dalam batas ini. Kalau sebenarnya ada, <button type="button" class="tautan" onclick="mulaiAjar()">tunjuk 6 pohonnya</button> supaya DigiPalm belajar bentuknya.';
+    const BELUM_KENAL = 'Tidak ada pola tanam sawit yang terbaca di dalam batas ini. Kalau sebenarnya ada, <button type="button" class="tautan" onclick="mulaiAjar()">tunjuk 6 pohonnya</button> supaya DigiPalm belajar bentuknya.';
     let penandaContoh = [];
     // Pengenal bawaan menghitung tanpa contoh. Contoh hanya wajib kalau ia belum mengenali apa pun di blok ini.
     const butuhContoh = () => (state.stagingTrees.length ? 1 : MIN_CONTOH);
@@ -3638,6 +3739,16 @@ input[type=file]::file-selector-button{border:0;background:var(--hijau-muda);col
       }
       gambarContoh(); teksAjar(); refreshAllUI();
     }
+    function kerjaPola(arg, data, kabar) {
+      const kode = `const bobotUkur=${bobotUkur.toString()};const ubahUkuran=${ubahUkuran.toString()};const baca=${bacaPolaTanam.toString()};self.onmessage=(e)=>{const j=e.data,dalam=(x,y)=>j.sel[Math.min(j.ts-1,Math.max(0,Math.floor(y/j.height*j.ts)))*j.ls+Math.min(j.ls-1,Math.max(0,Math.floor(x/j.width*j.ls)))]===1;const h=baca(new Uint8ClampedArray(j.buffer),j.width,j.height,j.gsd,dalam,ubahUkuran,(f)=>self.postMessage({f}));self.postMessage({pohon:h.pohon,kebun:h.kebun,celah:h.celah});};`;
+      const url = URL.createObjectURL(new Blob([kode], { type: "application/javascript" })), salin = new Uint8ClampedArray(data);
+      return new Promise((ok, gagal) => {
+        const w = new Worker(url);
+        w.onmessage = (ev) => { if (ev.data.f !== undefined) return kabar(ev.data.f); w.terminate(); ok(ev.data); };
+        w.onerror = (er) => { w.terminate(); gagal(new Error("Penghitungan terhenti: " + er.message)); };
+        w.postMessage({ ...arg, buffer: salin.buffer }, [salin.buffer]);
+      }).finally(() => URL.revokeObjectURL(url));
+    }
     // Pengenal bawaan dulu, lalu koreksi pengguna: yang ditunjuk terlewat ditambah, yang ditunjuk keliru dibuang.
     async function hitungPohon(src, poly, blk, img) {
       if (src.gsd > 0.75) throw new Error("Blok ini terlalu luas, jadi citranya terlalu kasar untuk mengenali pohon. Bagi menjadi beberapa blok yang lebih kecil.");
@@ -3647,17 +3758,31 @@ input[type=file]::file-selector-button{border:0;background:var(--hijau-muda);col
         const s = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map((p) => src.pixelToLngLat(...p)), a = s.map((p) => p[0]), b = s.map((p) => p[1]);
         return Math.max(...a) >= kotak[0] && Math.min(...a) <= kotak[2] && Math.max(...b) >= kotak[1] && Math.min(...b) <= kotak[3];
       };
-      let pohon = [];
-      try {
-        const peta = await petaSawit(img.data, width, height, src.gsd, perlu, (f) => setAiProgress(3, `Mengenali pohon sawit, ${Math.round(f * 100)}%`));
-        pohon = applyMetricNmsAndClip(puncakSawit(peta, width, height), src.pixelToLngLat, poly, 5);
-      } catch (e) { if (!banyak) throw e; }
+      // 1. baca pola tanam; 2. kalau polanya tidak ada dan citranya setajam drone, kenali tajuk satu per satu
+      const cincin = (() => { const k = poly.geometry.coordinates[0]; return (x, y) => { const [a, b] = src.pixelToLngLat(x, y); let di = false; for (let i = 0, j = k.length - 1; i < k.length; j = i++) if (k[i][1] > b !== k[j][1] > b && a < (k[j][0] - k[i][0]) * (b - k[i][1]) / (k[j][1] - k[i][1]) + k[i][0]) di = !di; return di; }; })();
+      const ls = Math.ceil(width * src.gsd / 6), ts = Math.ceil(height * src.gsd / 6), sel = new Uint8Array(ls * ts);
+      for (let y = 0; y < ts; y++) for (let x = 0; x < ls; x++) sel[y * ls + x] = cincin((x + 0.5) * width / ls, (y + 0.5) * height / ts) ? 1 : 0;
+      const pola = await kerjaPola({ width, height, gsd: src.gsd, sel, ls, ts }, img.data, (f) => setAiProgress(3, `Membaca pola tanam, ${Math.round(f * 100)}%`));
+      let pohon = applyMetricNmsAndClip(pola.pohon, src.pixelToLngLat, poly, 5);
+      if (pola.kebun < 0.15 && src.gsd < 0.26) {
+        try {
+          const peta = await petaSawit(img.data, width, height, src.gsd, perlu, (f) => setAiProgress(3, `Mengenali pohon sawit, ${Math.round(f * 100)}%`));
+          const satu = applyMetricNmsAndClip(puncakSawit(peta, width, height), src.pixelToLngLat, poly, 5);
+          if (satu.length > pohon.length) pohon = satu;
+        } catch (e) { if (!banyak && !pohon.length) throw e; }
+      }
       const lain = await hitungDariContoh(src, poly, blk, img, banyak);
       const jauh = (isi, p, m) => !isi.some((t) => haversineMeters(t.lat, t.lng, p.lat, p.lng) < m);
       c.sawit.forEach(([lng, lat]) => { if (jauh(pohon, { lat, lng }, 4)) pohon.push({ lat, lng, conf: 99 }); });
       lain.trees.forEach((t) => { if (jauh(pohon, t, 5)) pohon.push(t); });
       const buang = c.bukan.map(([lng, lat]) => ({ lat, lng }));
-      return { trees: pohon.filter((p) => jauh(buang, p, 4)), obstacles: lain.obstacles };
+      // rintangan yang penuh pohon berarti salah baca (bayangan antartajuk), jadi dibuang
+      const rintangan = lain.obstacles.filter((o) => {
+        const b = [Math.min(...o.coords.map((q) => q[0])), Math.min(...o.coords.map((q) => q[1])), Math.max(...o.coords.map((q) => q[0])), Math.max(...o.coords.map((q) => q[1]))], pg = turf.polygon([o.coords]);
+        let n = 0; for (const p of pohon) if (p.lng >= b[0] && p.lng <= b[2] && p.lat >= b[1] && p.lat <= b[3] && turf.booleanPointInPolygon([p.lng, p.lat], pg)) n++;
+        return n < Math.max(1, turf.area(pg) / 10000 * 55);
+      });
+      return { trees: pohon.filter((p) => jauh(buang, p, 4)), obstacles: rintangan };
     }
     // Rintangan selalu dibaca; pencarian dari contoh hanya kalau contohnya cukup.
     async function hitungDariContoh(src, poly, blk, img, cari) {
@@ -3821,6 +3946,7 @@ input[type=file]::file-selector-button{border:0;background:var(--hijau-muda);col
     }
 
     function syncInspectedStagingMarker() {
+      if (state.stagingTrees.length > 250) return renderStagingMarkers();
       stagingMarkers.forEach((m, idx) => {
         const dot = m.getElement && m.getElement().querySelector(".dp-staging-dot");
         if (dot) dot.classList.toggle("is-inspected", idx === state.inspectIndex);
@@ -3831,7 +3957,17 @@ input[type=file]::file-selector-button{border:0;background:var(--hijau-muda);col
       stagingMarkers.forEach((m) => m.remove());
       stagingMarkers = [];
       if (!map) return;
+      // ribuan titik digambar sebagai lapisan peta; penanda yang bisa digeser hanya untuk pohon yang sedang diperiksa
+      const ramai = state.stagingTrees.length > 250;
+      if (mapLoaded) {
+        if (!map.getSource("calon-src")) {
+          map.addSource("calon-src", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
+          map.addLayer({ id: "calon-titik", type: "circle", source: "calon-src", paint: { "circle-radius": ["interpolate", ["exponential", 2], ["zoom"], 14, 0.9, 17, 2.4, 19, 5.5, 21, 11], "circle-color": "#FFC46B", "circle-stroke-color": "#3A1E05", "circle-stroke-width": ["interpolate", ["linear"], ["zoom"], 16, 0, 18, 1] } });
+        }
+        map.getSource("calon-src").setData({ type: "FeatureCollection", features: ramai ? state.stagingTrees.map((t) => ({ type: "Feature", properties: {}, geometry: { type: "Point", coordinates: [t.lng, t.lat] } })) : [] });
+      }
       state.stagingTrees.forEach((t, idx) => {
+        if (ramai && idx !== state.inspectIndex) return;
         const wrap = document.createElement("div");
         const dot = document.createElement("div");
         dot.className = "dp-staging-dot" + (idx === state.inspectIndex ? " is-inspected" : "");
@@ -3845,6 +3981,7 @@ input[type=file]::file-selector-button{border:0;background:var(--hijau-muda);col
           t.lng = ll.lng;
           t.lat = ll.lat;
           if (state.inspectIndex === idx) renderInspectCard();
+          else if (ramai) renderStagingMarkers();
         });
         stagingMarkers.push(marker);
       });
@@ -5118,7 +5255,7 @@ input[type=file]::file-selector-button{border:0;background:var(--hijau-muda);col
       btn.classList.toggle("hidden", state.stagingTrees.length > 0);
       btn.textContent = "Hitung pohon";
       el("hitungKet").classList.toggle("hidden", state.stagingTrees.length > 0);
-      el("hitungKet").textContent = ada ? "DigiPalm mengenali bentuk tajuk sawit dan melewati pohon lain, atap, dan sungai." : "Aktif setelah batas kebun digambar.";
+      el("hitungKet").textContent = ada ? "DigiPalm membaca pola tanam sawit. Hutan, semak, dan sebagian besar sawah dilewati." : "Aktif setelah batas kebun digambar.";
     }
 
     function geserGarisTab() {
