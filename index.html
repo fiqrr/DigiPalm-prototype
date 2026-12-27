@@ -5466,6 +5466,25 @@ details.menu[open]>.menu-isi{animation:pegas-menu .55s var(--pegas) both}
   .pembuka .lebur::after{background:linear-gradient(var(--kanvas) 0,rgba(238,243,235,.95) 26%,rgba(238,243,235,.88) 44%,rgba(238,243,235,.4) 54%,transparent 64%,transparent 86%,rgba(238,243,235,.6) 94%,var(--kanvas) 100%)}
 }
 </style>
+<style id="hero-animasi">
+/* hero video Blender satu layar penuh; video menempel saat digulir lalu larut ke bagian berikutnya */
+#beranda .lebur::after{display:none}
+.pembuka .lebur{overflow:clip}
+.pembuka .lebur video{display:block;position:sticky;inset:auto;transform:none;width:100%;object-fit:cover}
+.pembuka .lebur img{transition:opacity 1.2s}.pembuka .lebur:has(video.is-ready) img{opacity:0;animation:none}
+.pembuka::after{display:none}
+@media (min-width:861px){
+  .pembuka-isi{max-width:max(400px,40vw)}
+  .pembuka .lebur video{top:0;height:100svh;object-position:80% 50%}
+  #beranda .lebur::after{display:block;inset:0;background:linear-gradient(rgba(238,243,235,.95) 0,rgba(238,243,235,.86) calc(var(--kepala)*.8),rgba(238,243,235,0) calc(var(--kepala) + 48px)),linear-gradient(90deg,rgba(238,243,235,.97) 0,rgba(238,243,235,.93) 28%,rgba(238,243,235,.72) 38%,rgba(238,243,235,.3) 46%,rgba(238,243,235,0) 54%)}
+}
+@media (min-width:861px) and (max-width:1100px){
+  #beranda .lebur::after{background:linear-gradient(rgba(238,243,235,.95) 0,rgba(238,243,235,.86) calc(var(--kepala)*.8),rgba(238,243,235,0) calc(var(--kepala) + 48px)),linear-gradient(90deg,rgba(238,243,235,.97) 0,rgba(238,243,235,.92) 38%,rgba(238,243,235,.7) 47%,rgba(238,243,235,0) 63%)}
+}
+@media (max-width:860px){
+  .pembuka .lebur video{margin-top:52svh;top:52svh;height:48svh;object-position:90% 50%;-webkit-mask-image:linear-gradient(transparent,#000 12%);mask-image:linear-gradient(transparent,#000 12%)}
+}
+</style>
 <style id="sambung-hero">
 /* sambungan hero ke "cara kerja": larut silang, seluruhnya di bawah layar pertama */
 .pembuka{min-height:126svh}
